@@ -11,6 +11,8 @@ const RESERVED = new Set([
 	"CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "CLAUDE_CODE_RESUME_REASON", "CLAUDE_CODE_RESUME_PROMPT",
 	"CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_CLIENT_APP", "ANTHROPIC_CUSTOM_HEADERS",
 	"NODE_OPTIONS", "DEBUG", "DEBUG_CLAUDE_AGENT_SDK", "CLAUDE_CODE_DEBUG",
+	// The per-process cache TTL override binds one Pi and never reaches a child.
+	"CLAUDE_BRIDGE_CACHE_TTL", "CLAUDE_BRIDGE_CACHE_TTL_PID",
 ]);
 
 function record(value: unknown): value is Record<string, unknown> {

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Stands in for Claude Code on live turns and forked summaries. Appends one JSON
 // line per run to $FAKE_CLAUDE_RUNS: argv, whether it forks (--fork-session),
-// whether it persists the session, the session it resumes, and the prompt.
+// whether it persists the session, the session it resumes, the prompt, the
+// prompt-cache TTL it was given, and any CLAUDE_BRIDGE_CACHE_TTL* keys it saw.
 // A live turn whose prompt contains "USE A TOOL" stops on a tool call and waits,
 // as Claude Code does while the bridge runs the tool; other live turns reply
 // "OK". A forked run answers as $FAKE_FORK_MODE says: "summary" (default) with
@@ -39,7 +40,9 @@ for await (const line of createInterface({ input: process.stdin })) {
 	answered = true;
 	const content = message.message?.content;
 	const prompt = typeof content === "string" ? content : (content ?? []).filter((block) => block.type === "text").map((block) => block.text).join("");
-	appendFileSync(process.env.FAKE_CLAUDE_RUNS, JSON.stringify({ argv, fork, persist, resume, prompt }) + "\n");
+	appendFileSync(process.env.FAKE_CLAUDE_RUNS, JSON.stringify({ argv, fork, persist, resume, prompt,
+		ttl: process.env.CLAUDE_CODE_PROMPT_CACHE_TTL ?? null,
+		leaked: Object.keys(process.env).filter((key) => key.startsWith("CLAUDE_BRIDGE_CACHE_TTL")) }) + "\n");
 	init();
 	if (!fork && prompt.includes("USE A TOOL")) {
 		assistant([{ type: "tool_use", id: "toolu_live1", name: "mcp__custom-tools__bash", input: { command: "ls" } }], "tool_use");

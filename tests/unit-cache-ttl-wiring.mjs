@@ -18,7 +18,8 @@ const script = join(agentDir, "fake.mjs");
 writeFileSync(script, `
 import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-writeFileSync(${JSON.stringify(record)}, JSON.stringify({ ttl: process.env.CLAUDE_CODE_PROMPT_CACHE_TTL ?? null }));
+writeFileSync(${JSON.stringify(record)}, JSON.stringify({ ttl: process.env.CLAUDE_CODE_PROMPT_CACHE_TTL ?? null,
+	leaked: Object.keys(process.env).filter((k) => k.startsWith("CLAUDE_BRIDGE_CACHE_TTL")) }));
 const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
 const session_id = "00000000-0000-4000-8000-000000000003";
 let answered = false;
@@ -56,10 +57,19 @@ const globalConfig = join(agentDir, "claude-bridge.json");
 async function childTtl() {
 	rmSync(record, { force: true });
 	for await (const event of __test.streamClaudeAgentSdk(model, context, { cwd })) if (event.type === "error") throw new Error(event.error.errorMessage);
-	return JSON.parse(readFileSync(record, "utf8")).ttl;
+	const { ttl, leaked } = JSON.parse(readFileSync(record, "utf8"));
+	assert.deepEqual(leaked, [], "the override pair never reaches Claude Code");
+	return ttl;
+}
+function bind(ttl, pid) {
+	process.env.CLAUDE_BRIDGE_CACHE_TTL = ttl;
+	process.env.CLAUDE_BRIDGE_CACHE_TTL_PID = String(pid);
 }
 
-beforeEach(() => { __test.resetSharedSession(); writeConfig(projectConfig, undefined); writeConfig(globalConfig, undefined); });
+beforeEach(() => {
+	__test.resetSharedSession(); writeConfig(projectConfig, undefined); writeConfig(globalConfig, undefined);
+	delete process.env.CLAUDE_BRIDGE_CACHE_TTL; delete process.env.CLAUDE_BRIDGE_CACHE_TTL_PID;
+});
 
 describe("prompt cache TTL wiring", () => {
 	it("starts the child with a 1-hour TTL when the project asks for it", async () => {
@@ -69,6 +79,30 @@ describe("prompt cache TTL wiring", () => {
 
 	it("leaves the TTL alone by default", async () => {
 		assert.equal(await childTtl(), null);
+	});
+
+	it("applies an override bound to this process, and strips it from the child", async () => {
+		bind("1h", process.pid);
+		assert.equal(await childTtl(), "1h");
+	});
+
+	it("ignores an override bound to another pid", async () => {
+		bind("1h", process.pid + 1);
+		assert.equal(await childTtl(), null);
+	});
+
+	it("lets a bound 5m override beat a project's 1h", async () => {
+		writeConfig(projectConfig, "1h");
+		bind("5m", process.pid);
+		assert.equal(await childTtl(), null);
+	});
+
+	it("keeps the pair out of every inherited child env", () => {
+		bind("1h", process.pid);
+		const env = __test.inheritedChildEnv();
+		assert.equal(env.CLAUDE_BRIDGE_CACHE_TTL, undefined);
+		assert.equal(env.CLAUDE_BRIDGE_CACHE_TTL_PID, undefined);
+		assert.equal(process.env.CLAUDE_BRIDGE_CACHE_TTL, "1h", "the Pi's own env is untouched");
 	});
 
 	it("lets a project turn a global 1-hour TTL back to 5 minutes", async () => {

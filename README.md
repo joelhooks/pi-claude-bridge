@@ -77,6 +77,7 @@ Config: `~/.pi/agent/claude-bridge.json` (global) or the project Pi config direc
 - `autoMemoryEnabled` — enable Claude Code's auto-memory system (default `false`)
 - `pathToClaudeCodeExecutable` — path to the `claude` binary. Useful if your OS/filesystem has the SDK's bundled musl/glibc binaries in a place where they can't run. For example, with Nix you can set the binary to e.g. `"/home/you/.nix-profile/bin/claude"`.
 - `compactionFallbackModel` — a Pi model as `"provider/model"` that summarizes a compaction when Claude's safety classifier refuses the summary. Unset (the default): no fallback, and the session stops compacting through the bridge. Each refusal and fallback is logged to `claude-bridge/refusals.jsonl` in Pi's agent directory.
+- `cacheTtl` — `"5m"` (default) or `"1h"`, Claude Code's prompt-cache lifetime for this bridge's queries. A 1-hour write costs 2x the input price instead of 1.25x and pays back when a conversation comes back after 5 to 60 minutes. To set it for one Pi process instead of a directory, see [Per-process cache TTL](#per-process-cache-ttl).
 - `toolSearch` — let Claude Code defer Pi's tools (default off: every tool is declared upfront). `true` declares only their names, and Claude loads a definition with Claude Code's `ToolSearch` tool when it needs one. `{ "alwaysLoad": ["read", "bash"] }` does the same but keeps the named Pi tools declared upfront. The prompt prefix stays cached when a tool loads. Measured with Opus 5.5 and 28 tools: the first request fell from 11,654 to 3,203 prompt tokens, and the turn after a load read 3,937 tokens from cache and wrote 83.
 
 
@@ -84,7 +85,19 @@ Config: `~/.pi/agent/claude-bridge.json` (global) or the project Pi config direc
 
 Other extensions can ask for the same fork: a request carrying the header `x-claude-bridge-fork: 1`, ending on a user instruction, runs that instruction on a fork when the history before it is the live conversation, and as a one-shot of that history otherwise. The bridge announces this, and the cache event below, on `claude-bridge:capabilities`.
 
-**Cache lifetime event:** after each Claude Code API response on a live query, the bridge emits `claude-bridge:cache` on `pi.events` with `{ ttl: "5m" | "1h", sessionId, model, at }`. The conversation's prompt cache expires at `at` plus `ttl`. Forked summaries emit nothing, so they never move that expiry.
+**Cache lifetime event:** after each Claude Code API response on a live query, the bridge emits `claude-bridge:cache` on `pi.events` with `{ ttl: "5m" | "1h", source: "config" | "override" | "inherited" | "provider.env", sessionId, model, at }`. `ttl` is the TTL in the environment Claude Code actually received, and `source` names what decided it: `cacheTtl`, a [per-process override](#per-process-cache-ttl), a `CLAUDE_CODE_PROMPT_CACHE_TTL` inherited from Pi's own environment, or one set in `provider.env`. The conversation's prompt cache expires at `at` plus `ttl`. Forked summaries emit nothing, so they never move that expiry.
+
+### Per-process cache TTL
+
+`cacheTtl` applies to every Pi started in a directory. To give one Pi process its own TTL, bind it to that process's pid and `exec` Pi, which keeps the pid:
+
+```sh
+exec env CLAUDE_BRIDGE_CACHE_TTL=1h CLAUDE_BRIDGE_CACHE_TTL_PID=$$ pi
+```
+
+The bridge applies the override only when `CLAUDE_BRIDGE_CACHE_TTL_PID` equals its own pid and `CLAUDE_BRIDGE_CACHE_TTL` is `1h` or `5m`. A bound override decides the TTL for every Claude Code child of that Pi (live queries, forked and one-shot summaries, AskClaude): it beats `cacheTtl`, and a bound `5m` drops a `CLAUDE_CODE_PROMPT_CACHE_TTL` inherited from the environment or set in `provider.env`. Anything that Pi runs inherits the pair but has a different pid, so a nested `pi -p` ignores it and uses its config, and the bridge strips both variables from every Claude Code child (Claude Code gets the TTL only as `CLAUDE_CODE_PROMPT_CACHE_TTL`). A pair that doesn't apply is logged once to the debug log with the reason. `provider.env` can't set either variable.
+
+The binding is a pid, so it could in principle match an unrelated later process that reuses that pid and inherited the pair. That needs the binding process to have exited and the reusing process to have inherited the pair from it, so the bridge accepts the risk rather than adding a second check. If a launcher outlives its Pi, unset the pair before starting anything else.
 
 **Notices:** the startup notice points out when `provider.plan` is unset and records `startupNoticeShown` in the global config. There's also a deprecation notice on first use of AskClaude that records its display date as `askClaudeDeprecationShown`.
 
