@@ -66,3 +66,36 @@ export function withoutCacheTtlOverride<T extends Record<string, string | undefi
 	delete copy[CACHE_TTL_OVERRIDE_PID_VAR];
 	return copy;
 }
+
+/** Where the TTL a child actually receives was decided. */
+export type CacheTtlReportSource = CacheTtlSource | "inherited" | "provider.env";
+
+export interface CacheTtlReport {
+	ttl: CacheTtl;
+	source: CacheTtlReportSource;
+}
+
+const CHILD_TTL_VAR = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+
+/**
+ * The child env with the resolved TTL applied, and the TTL that env actually
+ * carries. A bound override is authoritative: the child gets exactly its value,
+ * so a bound 5m drops an inherited or provider.env `CLAUDE_CODE_PROMPT_CACHE_TTL`.
+ * Otherwise the env is built as it always was (config 1h on top of whatever was
+ * inherited), and the report says what decided it.
+ */
+export function applyCacheTtl<T extends Record<string, string | undefined>>(
+	base: T,
+	resolution: CacheTtlResolution,
+	providerEnvSetsTtl: boolean,
+): { env: T; report: CacheTtlReport } {
+	if (resolution.source === "override") {
+		const env: T = { ...base };
+		delete env[CHILD_TTL_VAR];
+		return { env: { ...env, ...cacheTtlEnv(resolution.ttl) }, report: { ttl: resolution.ttl, source: "override" } };
+	}
+	const env: T = { ...base, ...cacheTtlEnv(resolution.ttl) };
+	const ttl: CacheTtl = env[CHILD_TTL_VAR] === "1h" ? "1h" : "5m";
+	const fromEnv = resolution.ttl !== "1h" && base[CHILD_TTL_VAR] !== undefined;
+	return { env, report: { ttl, source: fromEnv ? (providerEnvSetsTtl ? "provider.env" : "inherited") : "config" } };
+}

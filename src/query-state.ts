@@ -49,8 +49,9 @@ export class QueryContext {
 	liveSessionId: string | null = null;
 	/** The prompt-cache lifetime this query asked for; null for queries that report none. */
 	cacheTtl: "5m" | "1h" | null = null;
-	/** Where cacheTtl came from: the bridge config or the pid-bound process override. */
-	cacheTtlSource: "config" | "override" | null = null;
+	/** What decided cacheTtl in the child's env: config, the pid-bound override,
+	 *  an inherited CLAUDE_CODE_PROMPT_CACHE_TTL, or provider.env. */
+	cacheTtlSource: "config" | "override" | "inherited" | "provider.env" | null = null;
 	/** The last API response announced on `claude-bridge:cache`. */
 	cacheAnnouncedId: string | null = null;
 	/** Last rate-limit rejection seen on this query. Claude Code sends it just before the

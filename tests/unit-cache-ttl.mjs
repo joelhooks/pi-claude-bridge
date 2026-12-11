@@ -66,3 +66,32 @@ describe("per-process cache TTL override", () => {
 		assert.equal(env.CLAUDE_BRIDGE_CACHE_TTL, "1h", "input not mutated");
 	});
 });
+
+import { applyCacheTtl } from "../src/cache-ttl.js";
+
+describe("applyCacheTtl: the child env and the TTL it really carries", () => {
+	const config = (ttl) => ({ ttl, source: "config" });
+	const override = (ttl) => ({ ttl, source: "override" });
+	const inherited1h = { PATH: "/bin", CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" };
+
+	it("builds the env exactly as before without an override", () => {
+		assert.deepEqual(applyCacheTtl({ PATH: "/bin" }, config("5m"), false),
+			{ env: { PATH: "/bin" }, report: { ttl: "5m", source: "config" } });
+		assert.deepEqual(applyCacheTtl({ PATH: "/bin" }, config("1h"), false),
+			{ env: { PATH: "/bin", CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }, report: { ttl: "1h", source: "config" } });
+	});
+
+	it("passes an inherited or provider.env value through and names it", () => {
+		assert.deepEqual(applyCacheTtl(inherited1h, config("5m"), false), { env: inherited1h, report: { ttl: "1h", source: "inherited" } });
+		assert.deepEqual(applyCacheTtl(inherited1h, config("5m"), true).report, { ttl: "1h", source: "provider.env" });
+		assert.deepEqual(applyCacheTtl({ CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" }, config("5m"), false).report, { ttl: "5m", source: "inherited" });
+		assert.deepEqual(applyCacheTtl(inherited1h, config("1h"), false).report, { ttl: "1h", source: "config" });
+	});
+
+	it("makes a bound override authoritative", () => {
+		assert.deepEqual(applyCacheTtl(inherited1h, override("5m"), true), { env: { PATH: "/bin" }, report: { ttl: "5m", source: "override" } });
+		assert.deepEqual(applyCacheTtl({ PATH: "/bin" }, override("1h"), false),
+			{ env: { PATH: "/bin", CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }, report: { ttl: "1h", source: "override" } });
+		assert.equal(inherited1h.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h", "input not mutated");
+	});
+});

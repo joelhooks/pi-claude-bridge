@@ -9,7 +9,7 @@
  * path; a fork that cannot run, or calls a tool, falls back to the one-shot.
  * A summary extension can ask for the same with `x-claude-bridge-fork: 1`.
  */
-import { describe, it, beforeEach, after } from "node:test";
+import { describe, it, beforeEach, afterEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -201,5 +201,37 @@ describe("a summary extension's fork request", () => {
 		const run = started().at(-1);
 		assert.equal(run.fork, false);
 		assert.match(run.prompt, /<conversation>[\s\S]*PELICAN-42[\s\S]*<\/conversation>\s*Summarize the conversation\./);
+	});
+});
+
+describe("a summary under an active per-process TTL override", () => {
+	const clear = () => { for (const key of ["CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_BRIDGE_CACHE_TTL", "CLAUDE_BRIDGE_CACHE_TTL_PID"]) delete process.env[key]; };
+	beforeEach(clear);
+	afterEach(clear);
+	const bind = (ttl) => { process.env.CLAUDE_BRIDGE_CACHE_TTL = ttl; process.env.CLAUDE_BRIDGE_CACHE_TTL_PID = String(process.pid); };
+
+	it("gives the fork and the one-shot fallback the live query's 1h", async () => {
+		bind("1h");
+		const history = await liveTurn("Remember the codeword PELICAN-42.");
+		assert.deepEqual(cacheEvents().map(({ ttl, source }) => ({ ttl, source })), [{ ttl: "1h", source: "override" }]);
+		process.env.FAKE_FORK_MODE = "tool";
+
+		await compact(compactEvent([...history, user("Now check the stock.", 3)], "e2"));
+
+		const runs = started();
+		assert.deepEqual(runs.map((run) => [run.fork, run.ttl]), [[false, "1h"], [true, "1h"], [false, "1h"]],
+			"live turn, fork, then the one-shot all get 1h");
+		assert.ok(runs.every((run) => run.leaked.length === 0), "the override pair never reaches Claude Code");
+	});
+
+	it("keeps a bound 5m over an inherited 1h in the fork too", async () => {
+		process.env.CLAUDE_CODE_PROMPT_CACHE_TTL = "1h";
+		bind("5m");
+		const history = await liveTurn("Remember the codeword PELICAN-42.");
+
+		await compact(compactEvent([...history, user("Now check the stock.", 3)], "e2"));
+
+		assert.deepEqual(started().map((run) => [run.fork, run.ttl]), [[false, null], [true, null]]);
+		assert.deepEqual(cacheEvents().map(({ ttl, source }) => ({ ttl, source })), [{ ttl: "5m", source: "override" }]);
 	});
 });

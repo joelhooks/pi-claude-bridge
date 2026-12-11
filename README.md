@@ -85,7 +85,7 @@ Config: `~/.pi/agent/claude-bridge.json` (global) or the project Pi config direc
 
 Other extensions can ask for the same fork: a request carrying the header `x-claude-bridge-fork: 1`, ending on a user instruction, runs that instruction on a fork when the history before it is the live conversation, and as a one-shot of that history otherwise. The bridge announces this, and the cache event below, on `claude-bridge:capabilities`.
 
-**Cache lifetime event:** after each Claude Code API response on a live query, the bridge emits `claude-bridge:cache` on `pi.events` with `{ ttl: "5m" | "1h", source: "config" | "override", sessionId, model, at }`; `source` says whether the TTL came from `cacheTtl` or a [per-process override](#per-process-cache-ttl). The conversation's prompt cache expires at `at` plus `ttl`. Forked summaries emit nothing, so they never move that expiry.
+**Cache lifetime event:** after each Claude Code API response on a live query, the bridge emits `claude-bridge:cache` on `pi.events` with `{ ttl: "5m" | "1h", source: "config" | "override" | "inherited" | "provider.env", sessionId, model, at }`. `ttl` is the TTL in the environment Claude Code actually received, and `source` names what decided it: `cacheTtl`, a [per-process override](#per-process-cache-ttl), a `CLAUDE_CODE_PROMPT_CACHE_TTL` inherited from Pi's own environment, or one set in `provider.env`. The conversation's prompt cache expires at `at` plus `ttl`. Forked summaries emit nothing, so they never move that expiry.
 
 ### Per-process cache TTL
 
@@ -95,7 +95,9 @@ Other extensions can ask for the same fork: a request carrying the header `x-cla
 exec env CLAUDE_BRIDGE_CACHE_TTL=1h CLAUDE_BRIDGE_CACHE_TTL_PID=$$ pi
 ```
 
-The bridge applies the override only when `CLAUDE_BRIDGE_CACHE_TTL_PID` equals its own pid and `CLAUDE_BRIDGE_CACHE_TTL` is `1h` or `5m`; a bound override beats `cacheTtl`. Anything that Pi runs inherits the pair but has a different pid, so a nested `pi -p` ignores it and uses its config, and the bridge strips both variables from every Claude Code child (Claude Code gets the TTL only as `CLAUDE_CODE_PROMPT_CACHE_TTL`). A pair that doesn't apply is logged once to the debug log with the reason. `provider.env` can't set either variable.
+The bridge applies the override only when `CLAUDE_BRIDGE_CACHE_TTL_PID` equals its own pid and `CLAUDE_BRIDGE_CACHE_TTL` is `1h` or `5m`. A bound override decides the TTL for every Claude Code child of that Pi (live queries, forked and one-shot summaries, AskClaude): it beats `cacheTtl`, and a bound `5m` drops a `CLAUDE_CODE_PROMPT_CACHE_TTL` inherited from the environment or set in `provider.env`. Anything that Pi runs inherits the pair but has a different pid, so a nested `pi -p` ignores it and uses its config, and the bridge strips both variables from every Claude Code child (Claude Code gets the TTL only as `CLAUDE_CODE_PROMPT_CACHE_TTL`). A pair that doesn't apply is logged once to the debug log with the reason. `provider.env` can't set either variable.
+
+The binding is a pid, so it could in principle match an unrelated later process that reuses that pid and inherited the pair. That needs the binding process to have exited and the reusing process to have inherited the pair from it, so the bridge accepts the risk rather than adding a second check. If a launcher outlives its Pi, unset the pair before starting anything else.
 
 **Notices:** the startup notice points out when `provider.plan` is unset and records `startupNoticeShown` in the global config. There's also a deprecation notice on first use of AskClaude that records its display date as `askClaudeDeprecationShown`.
 

@@ -19,7 +19,7 @@ import { extractAllToolResults as _extractAllToolResults, type McpResult } from 
 import { QueryContext, ctx } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
 import { claudeCodeSettings, globalConfigPath, loadConfig, markStartupNoticeShown, type Config } from "./config.js";
-import { cacheTtlEnv, resolveCacheTtl, withoutCacheTtlOverride, type CacheTtl, type CacheTtlSource } from "./cache-ttl.js";
+import { applyCacheTtl, resolveCacheTtl, withoutCacheTtlOverride, type CacheTtlResolution } from "./cache-ttl.js";
 import { TOOL_SEARCH_TOOL, toolSearchPlan, toolSearchQueryOptions, type ToolSearchPlan } from "./tool-search.js";
 import { ProviderEnvResolver, type ProviderEnv } from "./provider-env.js";
 import {
@@ -90,6 +90,20 @@ function inheritedChildEnv(): NodeJS.ProcessEnv {
 		...withoutCacheTtlOverride(process.env),
 		CLAUDE_CODE_MAX_RETRIES: process.env.CLAUDE_CODE_MAX_RETRIES ?? "15",
 	};
+}
+
+/** This process's cache TTL, from the config value and a pid-bound override.
+ *  An override that doesn't apply is logged once with the reason. */
+function resolveProcessCacheTtl(configValue: unknown): CacheTtlResolution {
+	const resolution = resolveCacheTtl(configValue, process.env, process.pid);
+	if (resolution.ignored) debugOnce(`provider: ignoring the CLAUDE_BRIDGE_CACHE_TTL override: ${resolution.ignored}`);
+	return resolution;
+}
+
+/** For spawns that take no TTL from config (compact one-shot, AskClaude): an
+ *  active override still decides the child's TTL; otherwise the env is unchanged. */
+function withCacheTtlOverride(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	return applyCacheTtl(env, resolveProcessCacheTtl(undefined), false).env;
 }
 
 // Sent as an ordinary prompt by a mid-turn continuation query (see
@@ -327,8 +341,11 @@ interface ForkShape {
 	cwd: string;
 	options: Omit<NonNullable<Parameters<typeof query>[0]["options"]>, "env" | "mcpServers" | "hooks" | "resume" | "forkSession" | "debug" | "debugFile" | "stderr">;
 	envConfig: ProviderEnv | undefined;
-	/** Variables the live query added over the resolved provider env (cache TTL). */
+	/** Variables the live query added over the resolved provider env (tool search). */
 	envOverlay: Record<string, string>;
+	/** The live query's cache TTL resolution, applied the same way to the fork. */
+	cacheTtl: CacheTtlResolution;
+	providerEnvSetsTtl: boolean;
 	/** The tool list the live query's MCP server declared, without handlers. */
 	toolDefs: ToolDef[];
 }
@@ -619,7 +636,7 @@ async function runForkedSummary(prompt: string, source: { sessionId: string; sha
 		prompt: promptStream.stream,
 		options: {
 			...shape.options,
-			env: { ...resolved, ...shape.envOverlay },
+			env: applyCacheTtl({ ...resolved, ...shape.envOverlay }, shape.cacheTtl, shape.providerEnvSetsTtl).env,
 			...(shape.toolDefs.length ? { mcpServers: { [MCP_SERVER_NAME]: server } } : {}),
 			...(hooks ? { hooks } : {}),
 			resume: source.sessionId,
@@ -792,7 +809,8 @@ async function runIsolatedSummary(
 		providerEnvResolver.assertFresh(childEnv);
 		// Pi asks for no retention on one-off summaries. Nothing reads that cache
 		// entry back, and writing one costs 1.25x the input price instead of 1x.
-		const summaryEnv = options?.cacheRetention === "none" ? { ...childEnv, DISABLE_PROMPT_CACHING: "1" } : childEnv;
+		const ttlEnv = withCacheTtlOverride(childEnv);
+		const summaryEnv = options?.cacheRetention === "none" ? { ...ttlEnv, DISABLE_PROMPT_CACHING: "1" } : ttlEnv;
 		sdkQuery = queryImpl({
 			prompt: promptText,
 			options: {
@@ -2555,18 +2573,14 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// --- Fresh query ---
 	const spawnCwd = (options as { cwd?: string } | undefined)?.cwd ?? sessionCwdFor(options?.sessionId);
 	let envConfig: ProviderEnv | undefined;
-	let cacheTtl: CacheTtl = "5m";
-	let cacheTtlSource: CacheTtlSource = "config";
+	let cacheTtl: CacheTtlResolution = { ttl: "5m", source: "config" };
 	let toolSearch: ToolSearchPlan = toolSearchPlan(undefined);
 	try {
 		const gone = missingWorkingDirectory(spawnCwd);
 		if (gone) throw gone;
 		const providerConfig = loadConfig(spawnCwd, true).provider;
 		envConfig = providerConfig?.env;
-		const ttl = resolveCacheTtl(providerConfig?.cacheTtl, process.env, process.pid);
-		if (ttl.ignored) debugOnce(`provider: ignoring the CLAUDE_BRIDGE_CACHE_TTL override: ${ttl.ignored}; using config TTL ${ttl.ttl}`);
-		cacheTtl = ttl.ttl;
-		cacheTtlSource = ttl.source;
+		cacheTtl = resolveProcessCacheTtl(providerConfig?.cacheTtl);
 		toolSearch = toolSearchPlan(providerConfig?.toolSearch);
 	}
 	catch (error) {
@@ -2764,14 +2778,17 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// also autocompact would double-flush the prompt cache and races pi's
 	// threshold with CC's, including CC's anti-thrashing guard (issue #8).
 	// Manual /compact in CC still works (we never invoke it).
-	if (cacheTtl !== "5m" || cacheTtlSource !== "config") debug(`provider: prompt cache TTL ${cacheTtl} (${cacheTtlSource})`);
+	if (cacheTtl.source === "override") debug(`provider: prompt cache TTL ${cacheTtl.ttl} (override)`);
+	else if (cacheTtl.ttl !== "5m") debug(`provider: prompt cache TTL ${cacheTtl.ttl}`);
 	const toolSearchOptions = toolSearchQueryOptions(toolSearch);
 	if (toolSearch.enabled) debug(`provider: tool search on, ${toolSearch.alwaysLoad.size} tool(s) always loaded`);
 	// Everything this query adds over the resolved provider env; a forked summary re-sends it.
-	const envOverlay = { ...cacheTtlEnv(cacheTtl), ...toolSearchOptions.env };
-	queryCtx.cacheTtl = cacheTtl;
-	queryCtx.cacheTtlSource = cacheTtlSource;
-	const childEnv = { ...resolvedEnv, ...envOverlay };
+	const envOverlay = { ...toolSearchOptions.env };
+	const providerEnvSetsTtl = envConfig !== undefined && Object.hasOwn(envConfig, "CLAUDE_CODE_PROMPT_CACHE_TTL");
+	// The TTL reported is the one in the env the child actually receives.
+	const { env: childEnv, report: cacheReport } = applyCacheTtl({ ...resolvedEnv, ...envOverlay }, cacheTtl, providerEnvSetsTtl);
+	queryCtx.cacheTtl = cacheReport.ttl;
+	queryCtx.cacheTtlSource = cacheReport.source;
 	const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 		cwd,
 		env: childEnv,
@@ -2818,7 +2835,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 
 	if (!isReentrant) {
 		const { env: _env, mcpServers: _servers, hooks: _hooks, resume: _resume, forkSession: _fork, debug: _debug, debugFile: _debugFile, stderr: _stderr, ...shared } = queryOptions;
-		forkShape = { cwd, options: shared, envConfig, envOverlay, toolDefs: toolDefsFor(mcpTools, toolSearch.alwaysLoad) };
+		forkShape = { cwd, options: shared, envConfig, envOverlay, cacheTtl, providerEnvSetsTtl, toolDefs: toolDefsFor(mcpTools, toolSearch.alwaysLoad) };
 	}
 
 	// 3. Start SDK query and claim it for this context
@@ -3187,7 +3204,7 @@ async function promptAndWait(
 		prompt,
 		options: {
 			cwd,
-			env: childEnv,
+			env: withCacheTtlOverride(childEnv),
 			permissionMode: "bypassPermissions",
 			settings: { ...claudeCodeSettings(providerSettings), claudeMdExcludes: CLAUDE_MD_EXCLUDES },
 			skills: [],
