@@ -20,3 +20,49 @@ export function parseCacheTtl(value: unknown): CacheTtl {
 export function cacheTtlEnv(ttl: CacheTtl): Record<string, string> {
 	return ttl === "1h" ? { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" } : {};
 }
+
+// A per-process override for one launching Pi, bound to its pid so that nothing
+// it runs inherits it: a nested `pi -p` sees a pid that isn't its own and
+// ignores the pair, and the bridge strips both variables from every Claude Code
+// child (see withoutCacheTtlOverride). Launch with
+//   exec env CLAUDE_BRIDGE_CACHE_TTL=1h CLAUDE_BRIDGE_CACHE_TTL_PID=$$ pi …
+// `exec` keeps the shell's pid, so the binding names the Pi process.
+export const CACHE_TTL_OVERRIDE_VAR = "CLAUDE_BRIDGE_CACHE_TTL";
+export const CACHE_TTL_OVERRIDE_PID_VAR = "CLAUDE_BRIDGE_CACHE_TTL_PID";
+
+export type CacheTtlSource = "config" | "override";
+
+export interface CacheTtlResolution {
+	ttl: CacheTtl;
+	source: CacheTtlSource;
+	/** Why a present override pair was ignored; undefined when absent or applied. */
+	ignored?: string;
+}
+
+/** The TTL in effect for this process: a pid-bound override when it is bound to
+ *  `pid` and valid, otherwise the config's `cacheTtl` exactly as before. */
+export function resolveCacheTtl(
+	configValue: unknown,
+	env: Readonly<Record<string, string | undefined>>,
+	pid: number,
+): CacheTtlResolution {
+	const fromConfig = (ignored?: string): CacheTtlResolution =>
+		({ ttl: parseCacheTtl(configValue), source: "config", ...(ignored ? { ignored } : {}) });
+	const value = env[CACHE_TTL_OVERRIDE_VAR];
+	const boundPid = env[CACHE_TTL_OVERRIDE_PID_VAR];
+	if (value === undefined && boundPid === undefined) return fromConfig();
+	if (boundPid === undefined) return fromConfig(`${CACHE_TTL_OVERRIDE_PID_VAR} missing`);
+	if (!/^[1-9][0-9]*$/.test(boundPid)) return fromConfig(`${CACHE_TTL_OVERRIDE_PID_VAR} malformed`);
+	if (Number(boundPid) !== pid) return fromConfig(`bound to pid ${boundPid}, not this process (${pid})`);
+	if (value !== "1h" && value !== "5m") return fromConfig(`${CACHE_TTL_OVERRIDE_VAR} must be 1h or 5m`);
+	return { ttl: value, source: "override" };
+}
+
+/** A copy of `env` without the override pair: it never reaches a Claude Code
+ *  child, which gets the TTL only through cacheTtlEnv(). */
+export function withoutCacheTtlOverride<T extends Record<string, string | undefined>>(env: T): T {
+	const copy = { ...env };
+	delete copy[CACHE_TTL_OVERRIDE_VAR];
+	delete copy[CACHE_TTL_OVERRIDE_PID_VAR];
+	return copy;
+}

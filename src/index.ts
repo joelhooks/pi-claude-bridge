@@ -19,7 +19,7 @@ import { extractAllToolResults as _extractAllToolResults, type McpResult } from 
 import { QueryContext, ctx } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
 import { claudeCodeSettings, globalConfigPath, loadConfig, markStartupNoticeShown, type Config } from "./config.js";
-import { cacheTtlEnv, parseCacheTtl, type CacheTtl } from "./cache-ttl.js";
+import { cacheTtlEnv, resolveCacheTtl, withoutCacheTtlOverride, type CacheTtl, type CacheTtlSource } from "./cache-ttl.js";
 import { TOOL_SEARCH_TOOL, toolSearchPlan, toolSearchQueryOptions, type ToolSearchPlan } from "./tool-search.js";
 import { ProviderEnvResolver, type ProviderEnv } from "./provider-env.js";
 import {
@@ -85,7 +85,9 @@ const CC_CHILD_ENV = {
 /** Defaults precede provider.env; safety controls are applied separately. */
 function inheritedChildEnv(): NodeJS.ProcessEnv {
 	return {
-		...process.env,
+		// The per-process TTL override is this Pi's alone; a child gets the TTL
+		// only through cacheTtlEnv().
+		...withoutCacheTtlOverride(process.env),
 		CLAUDE_CODE_MAX_RETRIES: process.env.CLAUDE_CODE_MAX_RETRIES ?? "15",
 	};
 }
@@ -143,6 +145,14 @@ function debug(...args: unknown[]) {
 	};
 	const msg = args.map(fmt).join(" ");
 	appendFileSync(DEBUG_LOG_PATH, `[${ts}] [${moduleInstanceId}] ${msg}\n`);
+}
+
+// For conditions that hold for the life of the process, logged once each.
+const debuggedOnce = new Set<string>();
+function debugOnce(line: string) {
+	if (debuggedOnce.has(line)) return;
+	debuggedOnce.add(line);
+	debug(line);
 }
 
 // Per-query CLI debug capture. When CLAUDE_BRIDGE_DEBUG=1, ask the Claude Code
@@ -1306,6 +1316,7 @@ async function forwardStream(from: AssistantMessageEventStream, to: AssistantMes
 let queryImpl: typeof query = query;
 
 export const __test = {
+	inheritedChildEnv,
 	setQuery(fn: typeof query | null) {
 		queryImpl = fn ?? query;
 	},
@@ -2274,7 +2285,7 @@ async function consumeQuery(
 			const body = (message as { message?: { id?: string; model?: string } }).message;
 			if (body?.id && body.id !== queryCtx.cacheAnnouncedId) {
 				queryCtx.cacheAnnouncedId = body.id;
-				emitPiEvent?.(CACHE_CHANNEL, { ttl: queryCtx.cacheTtl, sessionId: capturedSessionId ?? queryCtx.liveSessionId, model: body.model, at: Date.now() });
+				emitPiEvent?.(CACHE_CHANNEL, { ttl: queryCtx.cacheTtl, source: queryCtx.cacheTtlSource, sessionId: capturedSessionId ?? queryCtx.liveSessionId, model: body.model, at: Date.now() });
 			}
 		}
 		if (!queryCtx.currentPiStream || !queryCtx.turnOutput) continue;
@@ -2545,13 +2556,17 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const spawnCwd = (options as { cwd?: string } | undefined)?.cwd ?? sessionCwdFor(options?.sessionId);
 	let envConfig: ProviderEnv | undefined;
 	let cacheTtl: CacheTtl = "5m";
+	let cacheTtlSource: CacheTtlSource = "config";
 	let toolSearch: ToolSearchPlan = toolSearchPlan(undefined);
 	try {
 		const gone = missingWorkingDirectory(spawnCwd);
 		if (gone) throw gone;
 		const providerConfig = loadConfig(spawnCwd, true).provider;
 		envConfig = providerConfig?.env;
-		cacheTtl = parseCacheTtl(providerConfig?.cacheTtl);
+		const ttl = resolveCacheTtl(providerConfig?.cacheTtl, process.env, process.pid);
+		if (ttl.ignored) debugOnce(`provider: ignoring the CLAUDE_BRIDGE_CACHE_TTL override: ${ttl.ignored}; using config TTL ${ttl.ttl}`);
+		cacheTtl = ttl.ttl;
+		cacheTtlSource = ttl.source;
 		toolSearch = toolSearchPlan(providerConfig?.toolSearch);
 	}
 	catch (error) {
@@ -2749,12 +2764,13 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// also autocompact would double-flush the prompt cache and races pi's
 	// threshold with CC's, including CC's anti-thrashing guard (issue #8).
 	// Manual /compact in CC still works (we never invoke it).
-	if (cacheTtl !== "5m") debug(`provider: prompt cache TTL ${cacheTtl}`);
+	if (cacheTtl !== "5m" || cacheTtlSource !== "config") debug(`provider: prompt cache TTL ${cacheTtl} (${cacheTtlSource})`);
 	const toolSearchOptions = toolSearchQueryOptions(toolSearch);
 	if (toolSearch.enabled) debug(`provider: tool search on, ${toolSearch.alwaysLoad.size} tool(s) always loaded`);
 	// Everything this query adds over the resolved provider env; a forked summary re-sends it.
 	const envOverlay = { ...cacheTtlEnv(cacheTtl), ...toolSearchOptions.env };
 	queryCtx.cacheTtl = cacheTtl;
+	queryCtx.cacheTtlSource = cacheTtlSource;
 	const childEnv = { ...resolvedEnv, ...envOverlay };
 	const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 		cwd,

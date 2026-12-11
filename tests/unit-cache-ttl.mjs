@@ -16,3 +16,53 @@ describe("cache TTL setting", () => {
 		assert.deepEqual(cacheTtlEnv("5m"), {});
 	});
 });
+
+import { resolveCacheTtl, withoutCacheTtlOverride } from "../src/cache-ttl.js";
+
+describe("per-process cache TTL override", () => {
+	const pid = 4242;
+	const pair = (ttl, boundPid) => ({ CLAUDE_BRIDGE_CACHE_TTL: ttl, CLAUDE_BRIDGE_CACHE_TTL_PID: boundPid });
+
+	it("applies when bound to this pid", () => {
+		assert.deepEqual(resolveCacheTtl(undefined, pair("1h", "4242"), pid), { ttl: "1h", source: "override" });
+	});
+
+	it("is ignored by a process that inherited another pid's binding (nested pi -p)", () => {
+		const r = resolveCacheTtl(undefined, pair("1h", "4241"), pid);
+		assert.equal(r.ttl, "5m");
+		assert.equal(r.source, "config");
+		assert.match(r.ignored, /pid 4241/);
+		assert.equal(resolveCacheTtl("1h", pair("5m", "4241"), pid).ttl, "1h");
+	});
+
+	it("is ignored when the pid is missing, malformed or 0", () => {
+		for (const bad of [undefined, "", "abc", "42.0", " 4242", "0", "-4242", "04242"]) {
+			const r = resolveCacheTtl(undefined, pair("1h", bad), pid);
+			assert.deepEqual([r.ttl, r.source], ["5m", "config"], `pid ${JSON.stringify(bad)}`);
+			assert.ok(r.ignored, `pid ${JSON.stringify(bad)} names why`);
+		}
+	});
+
+	it("is ignored for a bad TTL value", () => {
+		for (const bad of [undefined, "", "2h", "1H", "60m", "adaptive"]) {
+			const r = resolveCacheTtl("1h", pair(bad, "4242"), pid);
+			assert.deepEqual([r.ttl, r.source], ["1h", "config"], `ttl ${JSON.stringify(bad)}`);
+			assert.ok(r.ignored);
+		}
+	});
+
+	it("leaves normal project settings alone", () => {
+		assert.deepEqual(resolveCacheTtl("1h", {}, pid), { ttl: "1h", source: "config" });
+		assert.deepEqual(resolveCacheTtl(undefined, {}, pid), { ttl: "5m", source: "config" });
+	});
+
+	it("wins over the config when bound", () => {
+		assert.deepEqual(resolveCacheTtl("1h", pair("5m", "4242"), pid), { ttl: "5m", source: "override" });
+	});
+
+	it("strips the pair without touching anything else", () => {
+		const env = { ...pair("1h", "4242"), PATH: "/bin", CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" };
+		assert.deepEqual(withoutCacheTtlOverride(env), { PATH: "/bin", CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" });
+		assert.equal(env.CLAUDE_BRIDGE_CACHE_TTL, "1h", "input not mutated");
+	});
+});
