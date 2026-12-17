@@ -131,18 +131,48 @@ Use this EXACT format:
 Keep each section concise. Preserve exact file paths, function names, and error messages.${focus}`;
 }
 
+/** The most files each compaction list keeps. Pi's lists are uncapped, and every bridge compaction re-adds the
+ *  previous one's, so a long-lived desk's summary grew to ~5,600 paths (~438K characters). That put the context
+ *  just under its compaction line after every compaction, so it compacted every 1–2 minutes (fleet-issue #125). */
+export const FILE_LIST_CAP = 200;
+
+type FileOps = { read: Set<string>; written: Set<string>; edited: Set<string> };
+
+/** Carry the previous compaction's lists into this one, newest first, and cap each list at FILE_LIST_CAP.
+ *  Pi skips a hook-written compaction's details, so the bridge re-adds them here. Files from the span being
+ *  summarized come first, most recent first; then the previous lists in their stored order, which this function
+ *  also wrote newest first, so the cap always drops the oldest files. Mutates the sets in place so Pi's own
+ *  fallback compaction sees the same capped lists. */
+export function carryFileOps(fileOps: FileOps, prior?: { readFiles?: unknown; modifiedFiles?: unknown }): { omittedRead: number; omittedModified: number } {
+	const priorRead = Array.isArray(prior?.readFiles) ? prior.readFiles.map(String) : [];
+	const priorModified = Array.isArray(prior?.modifiedFiles) ? prior.modifiedFiles.map(String) : [];
+	const modified = [...new Set([...[...fileOps.edited, ...fileOps.written].reverse(), ...priorModified])];
+	const modifiedSet = new Set(modified);
+	const read = [...new Set([...[...fileOps.read].reverse(), ...priorRead])].filter((file) => !modifiedSet.has(file));
+	const keptModified = modified.slice(0, FILE_LIST_CAP);
+	const keptRead = read.slice(0, FILE_LIST_CAP);
+	fileOps.edited.clear();
+	fileOps.written.clear();
+	fileOps.read.clear();
+	for (const file of keptModified) fileOps.edited.add(file);
+	for (const file of keptRead) fileOps.read.add(file);
+	return { omittedRead: read.length - keptRead.length, omittedModified: modified.length - keptModified.length };
+}
+
 /** Pi's read/modified file lists for a compaction (computeFileLists and
- *  formatFileOperations in Pi's compaction utils, which Pi does not export). */
-export function fileOperations(fileOps: { read: Set<string>; written: Set<string>; edited: Set<string> }): {
+ *  formatFileOperations in Pi's compaction utils, which Pi does not export). The lists keep the sets' order
+ *  (newest first after carryFileOps) so the next compaction's cap still drops the oldest; the text shows them sorted. */
+export function fileOperations(fileOps: FileOps, omitted: { omittedRead: number; omittedModified: number } = { omittedRead: 0, omittedModified: 0 }): {
 	readFiles: string[];
 	modifiedFiles: string[];
 	suffix: string;
 } {
 	const modified = new Set([...fileOps.edited, ...fileOps.written]);
-	const readFiles = [...fileOps.read].filter((file) => !modified.has(file)).sort();
-	const modifiedFiles = [...modified].sort();
+	const readFiles = [...fileOps.read].filter((file) => !modified.has(file));
+	const modifiedFiles = [...modified];
+	const more = (count: number) => (count > 0 ? `\n(${count} older files not listed)` : "");
 	const sections: string[] = [];
-	if (readFiles.length > 0) sections.push(`<read-files>\n${readFiles.join("\n")}\n</read-files>`);
-	if (modifiedFiles.length > 0) sections.push(`<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>`);
+	if (readFiles.length > 0) sections.push(`<read-files>\n${[...readFiles].sort().join("\n")}${more(omitted.omittedRead)}\n</read-files>`);
+	if (modifiedFiles.length > 0) sections.push(`<modified-files>\n${[...modifiedFiles].sort().join("\n")}${more(omitted.omittedModified)}\n</modified-files>`);
 	return { readFiles, modifiedFiles, suffix: sections.length ? `\n\n${sections.join("\n\n")}` : "" };
 }

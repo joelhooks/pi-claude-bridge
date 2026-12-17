@@ -40,7 +40,7 @@ import {
 import { collectCarriedAttachments, placeCarriedAttachments, type CarriedAttachment } from "./attachments.js";
 import { createToolServer, type McpToolDef } from "./mcp-server.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
-import { FORK_REQUEST_HEADER, fileOperations, isForkRequest, keptStart, summaryInstruction } from "./fork-summary.js";
+import { FORK_REQUEST_HEADER, carryFileOps, fileOperations, isForkRequest, keptStart, summaryInstruction } from "./fork-summary.js";
 import { buildActionSummary, type ToolCallState } from "./askclaude-ui.js";
 import { nonSystemMessages, toBridgeContext, transcriptPromptParts } from "./transcript.js";
 import { prefixDigest } from "./history-digest.js";
@@ -904,15 +904,17 @@ async function runIsolatedSummary(
 	}
 }
 
-function reinjectPriorCompactionFileOps(branchEntries: Array<{ type: string; details?: unknown }>, preparation: { fileOps: { read: Set<string>; edited: Set<string> } }): void {
+function reinjectPriorCompactionFileOps(branchEntries: Array<{ type: string; details?: unknown }>, preparation: { fileOps: { read: Set<string>; written: Set<string>; edited: Set<string> } }): { omittedRead: number; omittedModified: number } {
 	const prior = [...branchEntries]
 		.reverse()
 		.find((entry): entry is CompactionEntry => entry.type === "compaction");
 	const details = prior?.details as { readFiles?: unknown; modifiedFiles?: unknown } | undefined;
-	if (!Array.isArray(details?.readFiles) || !Array.isArray(details?.modifiedFiles)) return;
-	for (const file of details.readFiles) preparation.fileOps.read.add(String(file));
-	for (const file of details.modifiedFiles) preparation.fileOps.edited.add(String(file));
-	debug(`compact takeover: re-injected prior file ops read=${details.readFiles.length} modified=${details.modifiedFiles.length}`);
+	const omitted = carryFileOps(preparation.fileOps, details);
+	debug(
+		`compact takeover: carried file ops read=${preparation.fileOps.read.size} modified=${preparation.fileOps.edited.size} ` +
+		`omitted read=${omitted.omittedRead} modified=${omitted.omittedModified}`,
+	);
+	return omitted;
 }
 
 interface SyncResult {
@@ -3664,7 +3666,7 @@ export default function (pi: ExtensionAPI) {
 	// The summary on a fork of the live Claude Code conversation, which reads its
 	// prompt cache. Undefined when it cannot run, with the reason logged: the
 	// caller then summarizes as a one-shot, as before.
-	async function forkedCompaction(event: SessionBeforeCompactEvent, ctx: ExtensionContext) {
+	async function forkedCompaction(event: SessionBeforeCompactEvent, ctx: ExtensionContext, omitted?: { omittedRead: number; omittedModified: number }) {
 		const oneShot = (reason: string) => {
 			debug(`session_before_compact: one-shot summary, no fork (${reason})`);
 			return undefined;
@@ -3688,7 +3690,7 @@ export default function (pi: ExtensionAPI) {
 		if (outcome.error) return oneShot(`the fork failed: ${outcome.error}`);
 		if (outcome.calledTool) return oneShot("the fork called a tool instead of summarizing");
 		if (!outcome.text.trim()) return oneShot("the fork returned no summary");
-		const files = fileOperations(preparation.fileOps);
+		const files = fileOperations(preparation.fileOps, omitted);
 		const usage = ctx.model ? usageMessage(ctx.model, "", outcome.usage, "stop").usage : undefined;
 		debug(`session_before_compact: forked summary complete summaryLen=${outcome.text.length} kept=${kept.count}`);
 		return {
@@ -3723,8 +3725,8 @@ export default function (pi: ExtensionAPI) {
 			return { cancel: true };
 		}
 		try {
-			reinjectPriorCompactionFileOps(event.branchEntries, event.preparation);
-			const forked = await forkedCompaction(event, ctx);
+			const omitted = reinjectPriorCompactionFileOps(event.branchEntries, event.preparation);
+			const forked = await forkedCompaction(event, ctx, omitted);
 			if (forked) return forked;
 			const compaction = await compact(
 				event.preparation,
