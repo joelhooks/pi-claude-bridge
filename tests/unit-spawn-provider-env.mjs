@@ -1,9 +1,10 @@
 /**
  * A host routed through a proxy has no Claude Code login of its own; the
- * provider env block is its only credential. The compaction summary spawns
- * Claude Code with settingSources: [], so ~/.claude/settings.json cannot fill
- * the gap there. 2026-10-07: a worker's compaction failed with "Not logged in"
- * on a host whose bridge ignored provider.env.
+ * provider env block or ~/.claude/settings.json (apiKeyHelper, env) is its only
+ * credential. 2026-10-07: a worker's compaction failed with "Not logged in" on a
+ * host whose bridge ignored provider.env. 2026-12-17 (fleet-issue #174): the
+ * shitrats-mac-mini's did too, because the summary loaded no settings sources
+ * and that host keeps its credential in user settings.
  */
 import { describe, it, before } from "node:test";
 import assert from "node:assert/strict";
@@ -18,10 +19,11 @@ const { __test } = await import("../src/index.js");
 
 const cwd = mkdtempSync(join(tmpdir(), "spawn-env-project-"));
 const envDump = join(cwd, "child-env.txt");
+const argvDump = join(cwd, "child-argv.txt");
 const fakeClaude = join(cwd, "fake-claude");
 
 before(() => {
-	writeFileSync(fakeClaude, `#!/bin/sh\nenv > ${JSON.stringify(envDump)}\nexit 1\n`);
+	writeFileSync(fakeClaude, `#!/bin/sh\nenv > ${JSON.stringify(envDump)}\nprintf '%s\\n' "$@" > ${JSON.stringify(argvDump)}\nexit 1\n`);
 	chmodSync(fakeClaude, 0o755);
 	mkdirSync(join(cwd, ".pi"), { recursive: true });
 	writeFileSync(join(cwd, ".pi", "claude-bridge.json"), JSON.stringify({
@@ -46,5 +48,14 @@ describe("provider env on every Claude Code spawn", () => {
 			.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
 		assert.equal(env.ANTHROPIC_BASE_URL, "https://proxy.invalid", "compaction child bypassed the proxy");
 		assert.equal(env.ANTHROPIC_AUTH_TOKEN, "probe-token", "compaction child had no proxy credential");
+	});
+	// Fleet-issue #174: a host whose only credential is apiKeyHelper in ~/.claude/settings.json.
+	it("loads user and project settings in the summary child, with CLAUDE.md excluded", () => {
+		const argv = readFileSync(argvDump, "utf8").split("\n");
+		const flag = argv.find((arg) => arg.startsWith("--setting-sources"));
+		const sources = flag?.includes("=") ? flag.slice(flag.indexOf("=") + 1) : argv[argv.indexOf("--setting-sources") + 1];
+		assert.equal(sources, "user,project", `summary child setting sources: ${JSON.stringify(sources)}`);
+		const settings = argv[argv.indexOf("--settings") + 1] ?? "";
+		assert.match(settings, /claudeMdExcludes/, "summary child would load CLAUDE.md");
 	});
 });
