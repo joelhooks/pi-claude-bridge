@@ -816,10 +816,14 @@ async function runIsolatedSummary(
 			options: {
 				cwd,
 				env: summaryEnv,
-				settings: { autoMemoryEnabled: false },
+				// The user and project settings, as a live turn loads them: a host may keep its only credential
+				// there (`apiKeyHelper` and `env` in ~/.claude/settings.json), and with no sources the summary child
+				// started logged out while turns worked (fleet-issue #174, the shitrats-mac-mini person sessions).
+				// The same excludes as a turn keep CLAUDE.md and AGENTS.md out.
+				settings: { autoMemoryEnabled: false, claudeMdExcludes: CLAUDE_MD_EXCLUDES },
 				tools: [],
 				strictMcpConfig: true,
-				settingSources: [] as SettingSource[],
+				settingSources: ["user", "project"] as SettingSource[],
 				skills: [],
 				persistSession: false,
 				systemPrompt: context.systemPrompt,
