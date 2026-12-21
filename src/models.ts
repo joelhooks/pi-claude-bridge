@@ -113,11 +113,14 @@ const MEASURED_ONE_M = new Set([
 	// is unmeasured (our org gets 404) and follows its Fable sibling.
 	"claude-fable-5-2",
 	"claude-mythos-5-2",
+	// opus-5-6 and sonnet-5-6 [1m] measured 1M (CC 2.1.354 modelUsage, 2026-12-21).
+	"claude-opus-5-6",
 	"claude-opus-5-5",
 	"claude-opus-5",
 	"claude-opus-4-8",
 	"claude-opus-4-7",
   "claude-sonnet-5",
+	"claude-sonnet-5-6",
 	"claude-sonnet-5-5",
 	"claude-haiku-5-5",
 ]);
