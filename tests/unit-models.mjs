@@ -125,8 +125,21 @@ describe("supplemental models", () => {
 	});
 
 	it("add nothing without the clone source", () => {
-		const models = buildModels([mockPiAiModel("claude-opus-5-5")]);
-		assert.deepEqual(models.map((m) => m.id), ["claude-opus-5-5"]);
+		const models = buildModels([mockPiAiModel("claude-haiku-5-5")]);
+		assert.deepEqual(models.map((m) => m.id), ["claude-haiku-5-5"]);
+	});
+
+	it("add Opus and Sonnet 5.6 from their 5.5 siblings; opus and sonnet shortcuts pick 5.6", () => {
+		const models = buildModels([
+			mockPiAiModel("claude-opus-5-5", { contextWindow: 1000000, maxTokens: 128000 }),
+			mockPiAiModel("claude-sonnet-5-5", { contextWindow: 1000000, maxTokens: 128000 }),
+		]);
+		assert.equal(find(models, "claude-opus-5-6")?.name, "Claude Opus 5.6");
+		assert.equal(find(models, "claude-opus-5-6")?.maxTokens, 128000);
+		assert.equal(find(models, "claude-sonnet-5-6")?.name, "Claude Sonnet 5.6");
+		assert.equal(resolveModel(models, "opus")?.id, "claude-opus-5-6");
+		assert.equal(resolveModel(models, "sonnet")?.id, "claude-sonnet-5-6");
+		assert.equal(resolveModel(models, "claude-opus-5-5")?.id, "claude-opus-5-5", "5.5 stays selectable");
 	});
 });
 

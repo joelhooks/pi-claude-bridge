@@ -37,6 +37,10 @@ function versionRank(id: string): { family: string; tuple: [number, number] } {
 const SUPPLEMENTAL_MODELS: { id: string; name: string; cloneFrom: string }[] = [
 	{ id: "claude-fable-5-2", name: "Claude Fable 5.2", cloneFrom: "claude-fable-5-1" },
 	{ id: "claude-mythos-5-2", name: "Claude Mythos 5.2", cloneFrom: "claude-fable-5-1" },
+	// Claude Code 2.1.354 is the first CLI that accepts these, and it sends the
+	// same headers and body fields for each as for its 5.5 sibling.
+	{ id: "claude-opus-5-6", name: "Claude Opus 5.6", cloneFrom: "claude-opus-5-5" },
+	{ id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", cloneFrom: "claude-sonnet-5-5" },
 ];
 
 export function withSupplementalModels<T extends { id: string; name?: string }>(piAiModels: T[]): T[] {
