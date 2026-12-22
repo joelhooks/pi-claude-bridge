@@ -52,6 +52,14 @@ describe("isolated summary route", () => {
 			"Pi's session totals count summaries from this usage");
 	});
 
+	it("keeps the first part of a summary that passes the output limit", async () => {
+		process.env.FAKE_SUMMARY_FIRST_PART = "GOAL AND PLAN, ";
+		try {
+			const terminal = await summarize();
+			assert.equal(terminal?.message?.content.map((c) => c.text).join(""), "GOAL AND PLAN, FAKE SUMMARY");
+		} finally { delete process.env.FAKE_SUMMARY_FIRST_PART; }
+	});
+
 	it("runs at the requested thinking level", async () => {
 		await summarize({ reasoning: "high" });
 		const argv = JSON.parse(readFileSync(argvFile, "utf8"));

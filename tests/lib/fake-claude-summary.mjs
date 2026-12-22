@@ -24,6 +24,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 	}
 	if (message.type !== "user") continue;
 	send({ type: "system", subtype: "init", session_id, model: "fake", tools: [], mcp_servers: [], cwd: process.cwd(), permissionMode: "default", apiKeySource: "none", slash_commands: [], output_style: "default" });
+	if (process.env.FAKE_SUMMARY_FIRST_PART) {
+		// The summary passed the output limit: this part, then a continuation. `result` holds only the last part.
+		send({ type: "assistant", session_id, parent_tool_use_id: null, message: { id: "msg_part1", type: "message", role: "assistant", model: "fake", content: [{ type: "text", text: process.env.FAKE_SUMMARY_FIRST_PART }], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
+		send({ type: "user", session_id, parent_tool_use_id: null, message: { role: "user", content: [{ type: "text", text: "Output token limit hit. Resume directly." }] } });
+	}
 	send({ type: "assistant", session_id, parent_tool_use_id: null, message: { id: "msg_fake", type: "message", role: "assistant", model: "fake", content: [{ type: "text", text: "FAKE SUMMARY" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } } });
 	send({
 		type: "result", subtype: "success", is_error: false, session_id, result: "FAKE SUMMARY", num_turns: 1,
