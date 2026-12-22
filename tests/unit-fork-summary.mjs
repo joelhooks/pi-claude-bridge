@@ -157,6 +157,15 @@ describe("a compaction summary on the bridge", () => {
 		assert.match(notes[0]?.message ?? "", /safety classifier/);
 	});
 
+	it("keeps the first part of a summary that passes the output limit", async () => {
+		const history = await liveTurn("Remember the codeword PELICAN-42.");
+		process.env.FAKE_FORK_MODE = "continue";
+
+		const result = await compact(compactEvent([...history, user("Now check the stock.", 3)], "e2"));
+
+		assert.match(result?.compaction?.summary ?? "", /^## Goal\nShip the widget\.\n## Next\nTest it\./, JSON.stringify(result));
+	});
+
 	it("summarizes as a one-shot when the fork calls a tool", async () => {
 		const history = await liveTurn("Remember the codeword PELICAN-42.");
 		process.env.FAKE_FORK_MODE = "tool";

@@ -7,7 +7,8 @@
 // as Claude Code does while the bridge runs the tool; other live turns reply
 // "OK". A forked run answers as $FAKE_FORK_MODE says: "summary" (default) with
 // cache-read usage, "refuse" as the safety classifier does, or "tool" with a
-// tool call. The live session reports its own id; a fork reports a new one.
+// tool call, or "continue" with a summary cut at the output limit and finished in
+// a second message. The live session reports its own id; a fork reports a new one.
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
@@ -59,6 +60,13 @@ for await (const line of createInterface({ input: process.stdin })) {
 	} else if (mode === "tool") {
 		assistant([{ type: "tool_use", id: "toolu_fork1", name: "mcp__custom-tools__bash", input: { command: "ls" } }], "tool_use");
 		result("", {});
+	} else if (mode === "continue") {
+		// As Claude Code 2.1.321 does: every part is on the stream, `result` holds the last.
+		const part = (id, text) => send({ type: "assistant", session_id, parent_tool_use_id: null, message: { id, type: "message", role: "assistant", model: "fake", content: [{ type: "text", text }], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
+		part("msg_part1", "## Goal\nShip the wid");
+		send({ type: "user", session_id, parent_tool_use_id: null, message: { role: "user", content: [{ type: "text", text: "Output token limit hit. Resume directly." }] } });
+		part("msg_part2", "get.\n## Next\nTest it.");
+		result("get.\n## Next\nTest it.", {});
 	} else {
 		const usage = { input_tokens: 3, output_tokens: 40, cache_read_input_tokens: 9000, cache_creation_input_tokens: 200 };
 		assistant([{ type: "text", text: "FORKED SUMMARY" }], "end_turn", usage);

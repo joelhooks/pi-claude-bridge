@@ -14,6 +14,7 @@ import { dirname, join } from "path";
 import { PROVIDER_ID, messageContentToText, convertPiMessages } from "./convert.js";
 import { applyLongContext, buildModels, claudeCodeModelId, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX, renderSkillsBlock } from "./skills.js";
+import { SummaryText } from "./summary-text.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext, ctx } from "./query-state.js";
@@ -654,7 +655,7 @@ async function runForkedSummary(prompt: string, source: { sessionId: string; sha
 	};
 	if (signal?.aborted) onAbort();
 	else signal?.addEventListener("abort", onAbort, { once: true });
-	let assistantText = "";
+	const answer = new SummaryText();
 	try {
 		for await (const message of sdkQuery) {
 			if (outcome.aborted) break;
@@ -663,14 +664,14 @@ async function runForkedSummary(prompt: string, source: { sessionId: string; sha
 			} else if (message.type === "assistant") {
 				const body = (message as any).message;
 				if (body?.stop_reason === "refusal") outcome.refused = true;
-				for (const block of body?.content ?? []) {
-					if (block.type === "text" && typeof block.text === "string") assistantText += block.text;
-					if (block.type === "tool_use") outcome.calledTool = true;
-				}
+				answer.assistant(body);
+				if (body?.content?.some((block: { type: string }) => block.type === "tool_use")) outcome.calledTool = true;
+			} else if (message.type === "user") {
+				answer.user();
 			} else if (message.type === "result") {
 				outcome.error = resultErrorText(message);
 				outcome.usage = (message as unknown as { usage?: Record<string, number | undefined> }).usage;
-				if (!outcome.error && message.subtype === "success") outcome.text = (message as any).result || assistantText;
+				if (!outcome.error && message.subtype === "success") outcome.text = answer.text((message as any).result);
 				promptStream.end();
 			}
 		}
@@ -679,11 +680,11 @@ async function runForkedSummary(prompt: string, source: { sessionId: string; sha
 		promptStream.end();
 		try { sdkQuery.close(); } catch {}
 	}
-	outcome.text ||= assistantText;
+	outcome.text ||= answer.text();
 	if (outcome.error && REFUSAL_ERROR.test(outcome.error)) outcome.refused = true;
 	const u = outcome.usage ?? {};
 	debug(`fork summary: done refused=${outcome.refused} calledTool=${outcome.calledTool} aborted=${outcome.aborted} error=${outcome.error ?? "none"} `
-		+ `in=${u.input_tokens ?? 0} cacheRead=${u.cache_read_input_tokens ?? 0} cacheWrite=${u.cache_creation_input_tokens ?? 0} out=${u.output_tokens ?? 0} textLen=${outcome.text.length}`);
+		+ `in=${u.input_tokens ?? 0} cacheRead=${u.cache_read_input_tokens ?? 0} cacheWrite=${u.cache_creation_input_tokens ?? 0} out=${u.output_tokens ?? 0} parts=${answer.parts} textLen=${outcome.text.length}`);
 	return outcome;
 }
 
@@ -840,7 +841,7 @@ async function runIsolatedSummary(
 			else options.signal.addEventListener("abort", onAbort, { once: true });
 		}
 
-		let assistantText = "";
+		const answer = new SummaryText();
 		let finalText = "";
 		let errorText: string | undefined;
 		let resultUsage: Record<string, number | undefined> | undefined;
@@ -856,14 +857,14 @@ async function runIsolatedSummary(
 
 			if (message.type === "assistant") {
 				if ((message as any).message?.stop_reason === "refusal") refused = true;
-				for (const block of (message as any).message?.content ?? []) {
-					if (block.type === "text" && typeof block.text === "string") assistantText += block.text;
-				}
+				answer.assistant((message as any).message);
+			} else if (message.type === "user") {
+				answer.user();
 			} else if (message.type === "result") {
 				logServedContextWindow("compact summary", message, model);
 				errorText = resultErrorText(message);
 				resultUsage = (message as unknown as { usage?: Record<string, number | undefined> }).usage;
-				if (!errorText && message.subtype === "success") finalText = message.result || assistantText;
+				if (!errorText && message.subtype === "success") finalText = answer.text(message.result);
 			}
 		}
 
@@ -875,7 +876,7 @@ async function runIsolatedSummary(
 			return;
 		}
 
-		const text = finalText || assistantText;
+		const text = finalText || answer.text();
 		if (refused || (errorText && REFUSAL_ERROR.test(errorText))) {
 			const msg = `${SUMMARY_REFUSED}${errorText ? `: ${errorText}` : ""}`;
 			debug(`compact summary: ${msg}`);
@@ -891,7 +892,7 @@ async function runIsolatedSummary(
 			return;
 		}
 
-		debug(`compact summary: done textLen=${text.length}`);
+		debug(`compact summary: done parts=${answer.parts} textLen=${text.length}`);
 		const output = newAssistantOutput(model, text, "stop");
 		// Pi adds this to its session totals; without it every summary counts 0 tokens.
 		if (resultUsage) updateUsage(output, resultUsage, model);
