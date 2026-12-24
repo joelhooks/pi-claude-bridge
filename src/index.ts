@@ -2,7 +2,8 @@ import { calculateCost, StringEnum, type AssistantMessage, type AssistantMessage
 import * as piAi from "@earendil-works/pi-ai";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { buildSessionContext, compact, convertToLlm, serializeConversation, generateBranchSummary, keyHint, type BranchSummaryResult, type BuildSystemPromptOptions, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { query, type EffortLevel, type HookCallback, type SDKMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { BASE_URL_VAR, connectionHint, parseBaseUrl, withBaseUrl } from "./base-url.js";
+import { query as agentQuery, type EffortLevel, type HookCallback, type SDKMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
@@ -170,6 +171,9 @@ function debugOnce(line: string) {
 	debug(line);
 }
 
+const baseUrl = parseBaseUrl(process.env[BASE_URL_VAR]);
+if (baseUrl) debug(`provider: using ${baseUrl} from ${BASE_URL_VAR}`);
+
 // Per-query CLI debug capture. When CLAUDE_BRIDGE_DEBUG=1, ask the Claude Code
 // CLI subprocess to write its own debug log to a file we choose, and also
 // forward its stderr into our debug stream. Drops straight into the real SDK's
@@ -240,6 +244,10 @@ function resolveModel(input: string) {
 // --- Error handling ---
 
 function errorMessage(err: unknown): string {
+	return connectionHint(rawErrorMessage(err), baseUrl);
+}
+
+function rawErrorMessage(err: unknown): string {
 	if (err instanceof Error) return err.message;
 	if (err && typeof err === "object") {
 		const obj = err as Record<string, unknown>;
@@ -527,6 +535,11 @@ function extractIsolatedSummaryPrompt(messages: Context["messages"]): string {
  *  (429 capacity, overload, prompt-too-long) with `is_error` on an otherwise success-shaped
  *  result; the dedicated error subtypes carry `errors` instead. */
 function resultErrorText(message: SDKMessage): string | undefined {
+	const failure = rawResultErrorText(message);
+	return failure && connectionHint(failure, baseUrl);
+}
+
+function rawResultErrorText(message: SDKMessage): string | undefined {
 	const result = message as SDKMessage & { subtype?: string; is_error?: boolean; result?: string; errors?: unknown; error?: unknown };
 	if (result.subtype === "success") return result.is_error ? result.result || "Claude Code reported an error" : undefined;
 	if (Array.isArray(result.errors) && result.errors.length) return result.errors.map(String).join("\n");
@@ -812,7 +825,7 @@ async function runIsolatedSummary(
 		// entry back, and writing one costs 1.25x the input price instead of 1x.
 		const ttlEnv = withCacheTtlOverride(childEnv);
 		const summaryEnv = options?.cacheRetention === "none" ? { ...ttlEnv, DISABLE_PROMPT_CACHING: "1" } : ttlEnv;
-		sdkQuery = queryImpl({
+		sdkQuery = query({
 			prompt: promptText,
 			options: {
 				cwd,
@@ -1338,12 +1351,17 @@ async function forwardStream(from: AssistantMessageEventStream, to: AssistantMes
 
 // @internal
 // The SDK's query(), or a test double (see setQuery).
-let queryImpl: typeof query = query;
+let queryImpl = agentQuery;
+
+// One boundary for live turns, AskClaude and both kinds of summary.
+const query: typeof agentQuery = (request) => queryImpl(baseUrl
+	? { ...request, options: withBaseUrl(request.options, baseUrl) }
+	: request);
 
 export const __test = {
 	inheritedChildEnv,
 	setQuery(fn: typeof query | null) {
-		queryImpl = fn ?? query;
+		queryImpl = fn ?? agentQuery;
 	},
 	resetSharedSession() {
 		sharedSession = null;
@@ -2856,7 +2874,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		if (queryCtx.currentPiStream === stream) queryCtx.currentPiStream = null;
 		throw error;
 	}
-	const sdkQuery = queryImpl({ prompt: promptStream.stream, options: queryOptions });
+	const sdkQuery = query({ prompt: promptStream.stream, options: queryOptions });
 	gatedQuery = sdkQuery;
 	queryCtx.activeQuery = sdkQuery;
 	activeQueryContexts.add(queryCtx);
@@ -2942,7 +2960,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				open.stopReason = options?.signal?.aborted ? "aborted" : "error";
 				// The SDK drops its copy of the result text if any message follows the error
 				// result, so prefer the cause consumeQuery recorded off the result itself.
-				open.errorMessage ??= error instanceof Error ? error.message : String(error);
+				open.errorMessage ??= connectionHint(error instanceof Error ? error.message : String(error), baseUrl);
 			}
 			if (!isReentrant && queryCtx.activeQuery === sdkQuery) {
 				queryCtx.releasePendingToolCalls("Query ended");
