@@ -87,6 +87,20 @@ Other extensions can ask for the same fork: a request carrying the header `x-cla
 
 **Cache lifetime event:** after each Claude Code API response on a live query, the bridge emits `claude-bridge:cache` on `pi.events` with `{ ttl: "5m" | "1h", source: "config" | "override" | "inherited" | "provider.env", sessionId, model, at }`. `ttl` is the TTL in the environment Claude Code actually received, and `source` names what decided it: `cacheTtl`, a [per-process override](#per-process-cache-ttl), a `CLAUDE_CODE_PROMPT_CACHE_TTL` inherited from Pi's own environment, or one set in `provider.env`. The conversation's prompt cache expires at `at` plus `ttl`. Forked summaries emit nothing, so they never move that expiry.
 
+### Claude Code base URL
+
+To route one desk through a local proxy, set `CLAUDE_BRIDGE_ANTHROPIC_BASE_URL` when starting Pi:
+
+```sh
+CLAUDE_BRIDGE_ANTHROPIC_BASE_URL=http://127.0.0.1:18743 pi
+```
+
+Use only a trusted listener: it receives prompts and authentication headers. The bridge accepts `http://127.0.0.1:PORT`, `http://localhost:PORT` or `http://[::1]:PORT` (port 1–65535), and nothing else. No credentials, paths, queries or fragments. An invalid value stops the bridge at startup. Unset or empty leaves the SDK options unchanged.
+
+The bridge sets `ANTHROPIC_BASE_URL` in Claude Code's inline settings, ahead of `~/.claude/settings.json`, for turns, AskClaude, forked summaries and one-shot summaries. It leaves `apiKeyHelper`, the cache TTL and other provider settings alone. Debug logging shows the selected address. If the listener is down, unset `CLAUDE_BRIDGE_ANTHROPIC_BASE_URL` and restart the desk.
+
+The bridge strips the active switch from the Claude Code child environment. Claude Code and its tools can see the effective `ANTHROPIC_BASE_URL`. Other children of Pi inherit the bridge variable, not a rewritten shell `ANTHROPIC_BASE_URL`. Ordinary clients ignore it; a nested Pi with this bridge will use the same route unless you unset it for that child.
+
 ### Per-process cache TTL
 
 `cacheTtl` applies to every Pi started in a directory. To give one Pi process its own TTL, bind it to that process's pid and `exec` Pi, which keeps the pid:
