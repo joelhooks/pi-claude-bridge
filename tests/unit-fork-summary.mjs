@@ -11,6 +11,8 @@
  */
 import { describe, it, beforeEach, afterEach, after } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { query } from "@anthropic-ai/claude-agent-sdk";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -94,6 +96,28 @@ function compactEvent(branch, firstKeptEntryId) {
 }
 const compact = (event) => handlers.get("session_before_compact")(event, piCtx);
 
+function customHeaders(t, name, headers) {
+	for (const [key, value] of [["CLAUDE_BRIDGE_PARENT_SESSION_HEADER", name], ["ANTHROPIC_CUSTOM_HEADERS", headers]]) {
+		const saved = process.env[key];
+		t.after(() => {
+			if (saved === undefined) delete process.env[key];
+			else process.env[key] = saved;
+		});
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+}
+
+function captureHeaders(t) {
+	const seen = [];
+	__test.setQuery(request => {
+		seen.push(request.options.env.ANTHROPIC_CUSTOM_HEADERS);
+		return query(request);
+	});
+	t.after(() => __test.setQuery(null));
+	return seen;
+}
+
 beforeEach(async () => {
 	await __test.tearDownLiveQueryForCompaction("test-reset", 2000);
 	__test.resetSharedSession();
@@ -107,7 +131,20 @@ beforeEach(async () => {
 after(async () => { await __test.tearDownLiveQueryForCompaction("test-end", 2000); });
 
 describe("a compaction summary on the bridge", () => {
-	it("runs on an unpersisted fork of the live conversation and reads its cache", async () => {
+	for (const name of [undefined, "", "Authorization", "X-Bad\nHeader", "X--Bad", "X-" + "a".repeat(64), "x-API-Key"]) {
+		it(`leaves inherited headers untouched for ${JSON.stringify(name)} as the parent header`, async (t) => {
+			const inherited = "X-Test: keep\nX-Example-Parent-Session: untouched";
+			customHeaders(t, name, inherited);
+			const seen = captureHeaders(t);
+			const history = await liveTurn("Start here.");
+			await compact(compactEvent([...history, user("Continue.", 3)], "e2"));
+			assert.deepEqual(seen, [inherited, inherited]);
+		});
+	}
+
+	it("runs on an unpersisted fork of the live conversation and reads its cache", async (t) => {
+		customHeaders(t, "x-Example-Parent-Session", undefined);
+		const seen = captureHeaders(t);
 		const history = await liveTurn("Remember the codeword PELICAN-42.");
 		const branch = [...history, user("Now check the stock.", 3)];
 		const live = __test.getSharedSession()?.sessionId;
@@ -120,6 +157,7 @@ describe("a compaction summary on the bridge", () => {
 		assert.equal(summary.fork, true, `the summary did not fork: ${JSON.stringify(summary)}`);
 		assert.equal(summary.persist, false, "a fork must not be written to disk");
 		assert.equal(summary.resume, live, "forks the live session");
+		assert.deepEqual(seen, [undefined, `x-Example-Parent-Session: ${live}`]);
 		assert.match(summary.prompt, /Now check the stock\./, "the instruction names where the kept messages start");
 		assert.match(result?.compaction?.summary ?? "", /^FORKED SUMMARY/);
 		assert.equal(result.compaction.firstKeptEntryId, "e2");
@@ -128,7 +166,10 @@ describe("a compaction summary on the bridge", () => {
 		assert.equal(cacheEvents().length, 1, "a fork must not move the live cache's expiry");
 	});
 
-	it("forks the running query's session when compaction fires mid-run", async () => {
+	it("forks the running query's session when compaction fires mid-run", async (t) => {
+		const inherited = "X-Example-Agent: test\nx-example-parent-session: 11111111-1111-4111-8111-111111111111";
+		customHeaders(t, "X-Example-Parent-Session", inherited);
+		const seen = captureHeaders(t);
 		const messages = [user("USE A TOOL to list the files.", 1)];
 		const end = await terminal(__test.streamClaudeAgentSdk(model, { systemPrompt, tools, messages }, { cwd }));
 		assert.equal(end?.message?.stopReason, "toolUse", `expected a pending tool call: ${end?.error?.errorMessage}`);
@@ -141,7 +182,62 @@ describe("a compaction summary on the bridge", () => {
 		const summary = started().at(-1);
 		assert.equal(summary.fork, true, `the summary did not fork the running query: ${JSON.stringify(summary)}`);
 		assert.equal(summary.resume, "00000000-0000-4000-8000-0000000000a1");
+		assert.deepEqual(seen, ["X-Example-Agent: test", `X-Example-Agent: test\nX-Example-Parent-Session: ${summary.resume}`]);
+		assert.equal(process.env.ANTHROPIC_CUSTOM_HEADERS, inherited);
 		assert.match(result?.compaction?.summary ?? "", /^FORKED SUMMARY/);
+	});
+
+	it("sends the live parent only on the first rebuilt query after a tool-loop compaction", { timeout: 45000 }, async (t) => {
+		const messages = [user("USE A TOOL to list the files.", 1)];
+		const end = await terminal(__test.streamClaudeAgentSdk(model, { systemPrompt, tools, messages }, { cwd }));
+		const call = end.message.content.find(c => c.type === "toolCall");
+		messages.push(end.message, { role: "toolResult", toolCallId: call.id, toolName: "bash", isError: false, timestamp: 3,
+			content: [{ type: "text", text: "README.md" }] });
+		assert.equal(__test.getSharedSession(), null);
+		const compacted = () => handlers.get("session_compact")({ reason: "threshold" }, { sessionManager: { getBranch: () => entries(messages) } });
+		await compacted();
+
+		// Real Claude Code for the continuation. Stop at the first request, then
+		// rebuild the same id in place and compare the two request bodies.
+		const requests = [];
+		const server = createServer(async (req, res) => {
+			let data = "";
+			for await (const chunk of req) data += chunk;
+			if (req.url.split("?")[0] === "/v1/messages" && data.includes("README.md")) requests.push({ headers: req.headers, body: JSON.parse(data) });
+			res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "recorded" } }));
+		});
+		await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+		t.after(() => {
+			server.close();
+			__test.setQuery(null);
+		});
+		const url = `http://127.0.0.1:${server.address().port}`;
+		let session;
+		__test.setQuery(({ prompt, options }) => {
+			session = __test.getSharedSession();
+			return query({ prompt, options: { ...options, pathToClaudeCodeExecutable: undefined, settingSources: [],
+				settings: { env: { ANTHROPIC_BASE_URL: url } }, env: {
+					HOME: agentDir, PATH: process.env.PATH, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+					ANTHROPIC_BASE_URL: url, ANTHROPIC_API_KEY: "dummy", CLAUDE_CODE_MAX_RETRIES: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+					ANTHROPIC_CUSTOM_HEADERS: options.env.ANTHROPIC_CUSTOM_HEADERS,
+				} } });
+		});
+		customHeaders(t, "X-Example-Parent-Session", "X-Test: keep\nx-Example-Agent: test\nX-Example-Parent-Session: old");
+		const run = () => terminal(__test.streamClaudeAgentSdk(model, { systemPrompt, tools, messages }, { cwd }));
+		const first = await run();
+		assert.ok(requests.length, first?.error?.errorMessage);
+		const parent = "00000000-0000-4000-8000-0000000000a1";
+		assert.equal(requests[0].headers["x-example-parent-session"], parent);
+		assert.equal(requests[0].headers["x-example-agent"], "test");
+		assert.equal(requests[0].headers["x-test"], "keep");
+		assert.ok(!JSON.stringify(requests[0].body).includes(parent));
+		const [recorded] = requests.splice(0);
+		__test.setSharedSession(session);
+		await compacted();
+		await run();
+		assert.ok(requests.length);
+		assert.equal(requests[0].headers["x-example-parent-session"], undefined);
+		assert.deepEqual(recorded.body, requests[0].body);
 	});
 
 	it("keeps the fallback-model path when the classifier refuses the fork", async () => {

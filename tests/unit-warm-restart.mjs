@@ -86,6 +86,7 @@ describe("warm restart: adopting the previous process's session", () => {
 		__test.setSessionBranch(() => branchWith(prev.pointer));
 		const result = sync(prev.history, cwd);
 		assert.equal(result.sessionId, prev.pointer.sessionId, "resumes the previous transcript");
+		assert.equal(result.parentSessionId, prev.pointer.sessionId);
 		assert.equal(result.fork, true, "resumes it forked, so this process never writes the original");
 		assert.ok(!result.fresh, "no rebuild: the transcript already holds the history");
 		assert.equal(readFileSync(prev.jsonlPath, "utf8"), prev.bytes, "the previous transcript is untouched");

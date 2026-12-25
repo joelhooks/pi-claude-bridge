@@ -101,6 +101,18 @@ The bridge sets `ANTHROPIC_BASE_URL` in Claude Code's inline settings, ahead of 
 
 The bridge strips the active switch from the Claude Code child environment. Claude Code and its tools can see the effective `ANTHROPIC_BASE_URL`. Other children of Pi inherit the bridge variable, not a rewritten shell `ANTHROPIC_BASE_URL`. Ordinary clients ignore it; a nested Pi with this bridge will use the same route unless you unset it for that child.
 
+### Optional parent session header
+
+If your proxy can route a new Claude session to the same account as its predecessor, set the header name it expects:
+
+```sh
+CLAUDE_BRIDGE_PARENT_SESSION_HEADER=X-Example-Parent-Session pi
+```
+
+The bridge reads this setting for each query. It sends the previous Claude session ID on rotated rebuilds, restart forks and summary forks. It replaces any inherited copy of that header in the child's `ANTHROPIC_CUSTOM_HEADERS` and removes it when there is no parent. Unset or empty leaves headers untouched.
+
+Names must start with `X-` followed by 1–63 letters, digits or hyphens, starting with a letter or digit. Names are case-insensitive. `X-Api-Key` is not allowed. Nested Pi processes can inherit the setting, but `provider.env` cannot set it.
+
 ### Per-process cache TTL
 
 `cacheTtl` applies to every Pi started in a directory. To give one Pi process its own TTL, bind it to that process's pid and `exec` Pi, which keeps the pid:

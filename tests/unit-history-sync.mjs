@@ -80,6 +80,40 @@ const compactEvent = () => ({
 describe("content-aware session reuse", () => {
 	afterEach(() => __test.resetSharedSession());
 
+	it("does not claim a saved fork as a parent after a session switch", async () => {
+		const { handlers } = mockPi();
+		for (const reason of ["new", "resume", "fork"]) {
+			await handlers.get("session_start")({ reason }, {
+				ui: {}, mode: "tui", modelRegistry: { getProvider: () => ({}) },
+				sessionManager: { getSessionId: () => reason, getBranch: () => [] },
+			});
+			// Even if the selected branch has an adoptable pointer.
+			__test.setSharedSession({ sessionId: "11111111-1111-4111-8111-111111111111", fork: true, cursor: 2, cwd: process.cwd() });
+			const result = __test.syncSharedSession([user("one"), assistant("ok"), user("two")], process.cwd(), undefined, undefined, TOP);
+			assert.equal(result.fork, true);
+			assert.equal(result.parentSessionId, undefined, reason);
+		}
+		__test.setSessionBranch(undefined);
+	});
+
+	it("names a rotated predecessor once, only for the same top-level conversation", () => withCwd((cwd) => {
+		const history = [user("start"), assistant("done"), user("next")];
+		const sync = (scope = TOP) => __test.syncSharedSession(history, cwd, undefined, undefined, scope);
+		const first = sync();
+		assert.equal(first.parentSessionId, undefined);
+		const rotate = () => __test.setSharedSession({ ...__test.getSharedSession(), needsRebuild: true, forceRotate: true });
+		rotate();
+		const next = sync();
+		assert.notEqual(next.sessionId, first.sessionId);
+		assert.equal(next.parentSessionId, first.sessionId);
+		assert.equal(sync().parentSessionId, undefined);
+		rotate();
+		mockPi().handlers.get("session_tree")();
+		assert.equal(sync().parentSessionId, undefined);
+		rotate();
+		assert.equal(sync(NESTED).parentSessionId, undefined);
+	}));
+
 	it("rebuilds when an earlier message is replaced in place, and Claude Code gets the replacement", () => withCwd((cwd) => {
 		const history = [user("deploy to staging"), assistant("done"), user("now prod"), assistant("done too"), user("status?")];
 		const first = __test.syncSharedSession(history, cwd, undefined, undefined, TOP);
@@ -89,6 +123,7 @@ describe("content-aware session reuse", () => {
 		const next = __test.syncSharedSession(edited, cwd, undefined, undefined, TOP);
 
 		assert.equal(next.sessionId, first.sessionId, "rebuilt in place, same Claude Code session id");
+		assert.equal(next.parentSessionId, undefined);
 		assert.match(transcriptText(next.sessionId, cwd), /deploy to the canary only/, "the replacement must reach Claude Code");
 		assert.doesNotMatch(transcriptText(next.sessionId, cwd), /deploy to staging/);
 	}));

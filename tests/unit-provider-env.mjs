@@ -29,7 +29,7 @@ describe("provider.env parser", () => {
 	it("rejects knobs that bypass safety, diagnostics, or honest SDK identity", () => {
 		for (const key of ["DISABLE_AUTO_COMPACT", "ENABLE_CLAUDEAI_MCP_SERVERS", "CLAUDE_CODE_ENTRYPOINT",
 			"CLAUDE_CODE_RESUME_PROMPT", "ANTHROPIC_CUSTOM_HEADERS", "DEBUG_CLAUDE_AGENT_SDK", "NODE_OPTIONS",
-			"CLAUDE_BRIDGE_CACHE_TTL", "CLAUDE_BRIDGE_CACHE_TTL_PID"]) {
+			"CLAUDE_BRIDGE_PARENT_SESSION_HEADER", "CLAUDE_BRIDGE_CACHE_TTL", "CLAUDE_BRIDGE_CACHE_TTL_PID"]) {
 			assert.throws(() => parseProviderEnv({ [key]: "anything" }), /reserved/);
 		}
 	});
