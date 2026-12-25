@@ -659,7 +659,7 @@ async function runForkedSummary(prompt: string, source: { sessionId: string; sha
 			maxTurns: 1,
 			...makeCliDebugOptions("fork-summary", shape.envConfig !== undefined),
 		},
-	});
+	}, source.sessionId);
 	gated = sdkQuery;
 	const onAbort = () => {
 		outcome.aborted = true;
@@ -935,8 +935,13 @@ function reinjectPriorCompactionFileOps(branchEntries: Array<{ type: string; det
 	return omitted;
 }
 
+// One top-level sync consumes the live id saved before teardown. A branch
+// boundary (null) also rules out a parent inferred from a saved transcript.
+let compactionParent: string | null | undefined;
+
 interface SyncResult {
 	sessionId: string | null;
+	parentSessionId?: string;
 	preserveSharedSession?: boolean;
 	// The saved-rewrite epoch the synced history reflects.
 	epoch?: string;
@@ -1192,6 +1197,8 @@ function syncSharedSession(
 	modelId?: string,
 	{ topLevel = false, adopt }: { topLevel?: boolean; adopt?: { append: string | undefined } } = {},
 ): SyncResult {
+	const liveParent = topLevel ? compactionParent : null;
+	if (topLevel) compactionParent = undefined;
 	const history = nonSystemMessages(messages);
 	const priorMessages = history.slice(0, turnStart(history)); // everything before the current user turn
 
@@ -1229,7 +1236,12 @@ function syncSharedSession(
 			}
 			debug(`Case 3: ${trailingAssistantOnly ? "advanced cursor past trailing assistant, " : ""}resuming session ${sharedSession.sessionId.slice(0, 8)}, cursor=${sharedSession.cursor}`);
 			debug(`syncResult: path=reuse sessionId=${sharedSession.sessionId} cursor=${sharedSession.cursor}`);
-			return { sessionId: sharedSession.sessionId, ...(sharedSession.fork ? { fork: true } : {}), ...(topLevel && epoch !== undefined ? { epoch } : {}) };
+			return {
+				sessionId: sharedSession.sessionId,
+				...(sharedSession.fork ? { fork: true } : {}),
+				...(sharedSession.fork && liveParent !== null ? { parentSessionId: sharedSession.sessionId } : {}),
+				...(topLevel && epoch !== undefined ? { epoch } : {}),
+			};
 		}
 	}
 	// This is what keeps a reentrant subagent from taking over the parent's
@@ -1300,7 +1312,12 @@ function syncSharedSession(
 	}
 	debugSessionPaths(`${session.sessionId.slice(0, 8)}`, cwd, session.jsonlPath);
 	debug(`syncResult: path=rebuild sessionId=${session.sessionId} priors=${priorMessages.length} ${previousSessionId === undefined ? "first" : preserveId ? "preserved" : "rotated-post-abort"}`);
-	return { sessionId: session.sessionId, fresh: true, ...(topLevel && epoch !== undefined ? { epoch } : {}) };
+	const parent = liveParent === undefined ? previousSessionId : liveParent;
+	return {
+		sessionId: session.sessionId, fresh: true,
+		...(!preserveId && parent && parent !== session.sessionId ? { parentSessionId: parent } : {}),
+		...(topLevel && epoch !== undefined ? { epoch } : {}),
+	};
 }
 
 // Record that Claude Code's transcript now covers Pi's history up to `cursor`.
@@ -1354,9 +1371,28 @@ async function forwardStream(from: AssistantMessageEventStream, to: AssistantMes
 let queryImpl = agentQuery;
 
 // One boundary for live turns, AskClaude and both kinds of summary.
-const query: typeof agentQuery = (request) => queryImpl(baseUrl
-	? { ...request, options: withBaseUrl(request.options, baseUrl) }
-	: request);
+function query(request: Parameters<typeof agentQuery>[0], parentSessionId?: string): ReturnType<typeof agentQuery> {
+	let options = baseUrl ? withBaseUrl(request.options, baseUrl) : request.options;
+	// Another extension may opt in after this module loads.
+	const name = process.env.CLAUDE_BRIDGE_PARENT_SESSION_HEADER;
+	if (name && (!/^X-[A-Za-z0-9][A-Za-z0-9-]{0,62}$/i.test(name) || name.toLowerCase() === "x-api-key")) {
+		debugOnce("provider: ignoring invalid or reserved CLAUDE_BRIDGE_PARENT_SESSION_HEADER");
+	} else if (name && options?.env) {
+		// Never inherit another query's parent, even on an isolated call.
+		const headers = options.env.ANTHROPIC_CUSTOM_HEADERS;
+		const lines = headers ? headers.split("\n").filter(line => {
+			const colon = line.indexOf(":");
+			return colon < 0 || line.slice(0, colon).trim().toLowerCase() !== name.toLowerCase();
+		}) : [];
+		if (parentSessionId && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(parentSessionId)) {
+			lines.push(`${name}: ${parentSessionId}`);
+		}
+		if (headers !== undefined || lines.length) {
+			options = { ...options, env: { ...options.env, ANTHROPIC_CUSTOM_HEADERS: lines.join("\n") } };
+		}
+	}
+	return queryImpl({ ...request, options });
+}
 
 export const __test = {
 	inheritedChildEnv,
@@ -1364,6 +1400,7 @@ export const __test = {
 		queryImpl = fn ?? agentQuery;
 	},
 	resetSharedSession() {
+		compactionParent = undefined;
 		sharedSession = null;
 	},
 
@@ -2874,7 +2911,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		if (queryCtx.currentPiStream === stream) queryCtx.currentPiStream = null;
 		throw error;
 	}
-	const sdkQuery = query({ prompt: promptStream.stream, options: queryOptions });
+	const sdkQuery = query({ prompt: promptStream.stream, options: queryOptions }, syncResult.parentSessionId);
+	queryCtx.liveSessionId = null;
 	gatedQuery = sdkQuery;
 	queryCtx.activeQuery = sdkQuery;
 	activeQueryContexts.add(queryCtx);
@@ -2998,7 +3036,12 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	// marks the session for a rotated rebuild, which is what a compaction
 	// underneath the query needs too. `done` resolves after the finally above, so
 	// an awaiting caller sees the context out of activeQueryContexts.
-	queryCtx.teardown = () => { onAbort(); return done; };
+	queryCtx.teardown = () => {
+		// A first turn or a fork may only have its id in the live query.
+		if (topLevel && compactionParent !== null && queryCtx.liveSessionId) compactionParent = queryCtx.liveSessionId;
+		onAbort();
+		return done;
+	};
 	return stream;
 	};
 	// No env block: original synchronous spawn path, no lease or extra microtask.
@@ -3386,6 +3429,7 @@ export default function (pi: ExtensionAPI) {
 	const clearSession = (event: string) => {
 		debug(`${event}: clearing session ${sharedSession?.sessionId?.slice(0, 8) ?? "none"}`);
 		sharedSession = null;
+		compactionParent = null;
 		persistedPointerKey = undefined;
 		promptCaptures.clear();
 		promptCompositionError = undefined;
@@ -3834,6 +3878,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_tree", () => {
 		wakeRecoveryPending = false;
 		wakeRecoveryBoundary.invalidate();
+		compactionParent = null;
 		markRebuild("session_tree");
 	});
 
