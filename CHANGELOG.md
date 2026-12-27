@@ -2,6 +2,8 @@
 
 ## UNRELEASED
 
+- **Fix: report Claude Code model switches** — record the answering model on each Pi reply, tell the user and agent when Claude Code falls back after a refusal, and log the scope and category.
+
 - **Add: optional parent session header** — set `CLAUDE_BRIDGE_PARENT_SESSION_HEADER=X-Example-Parent-Session` to let a proxy reuse the previous Claude session's account on rotated rebuilds and forks. Off by default.
 
 - **Add: Claude Code base URL override** — set `CLAUDE_BRIDGE_ANTHROPIC_BASE_URL` at startup to route turns, AskClaude and both summary paths through a loopback listener, ahead of Claude Code's user settings.

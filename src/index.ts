@@ -13,7 +13,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, stat
 import { homedir } from "os";
 import { dirname, join } from "path";
 import { PROVIDER_ID, messageContentToText, convertPiMessages } from "./convert.js";
-import { applyLongContext, buildModels, claudeCodeModelId, type LongContextSettings, resolveModel as _resolveModel } from "./models.js";
+import { applyLongContext, buildModels, claudeCodeModelId, type LongContextSettings, resolveModel as _resolveModel, withSupplementalModels } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX, renderSkillsBlock } from "./skills.js";
 import { SummaryText } from "./summary-text.js";
 import { verifyWrittenSession as _verifyWrittenSession } from "./session-verify.js";
@@ -232,7 +232,8 @@ const SDK_TO_PI_TOOL_NAME: Record<string, string> = {
 };
 
 // MODELS is buildModels(getModels("anthropic")) — projection kept in models.js.
-const MODELS = buildModels(getModels("anthropic"));
+const catalog = withSupplementalModels(getModels("anthropic"));
+const MODELS = buildModels(catalog);
 let providerSettings: NonNullable<Config["provider"]> = {};
 const providerEnvResolver = new ProviderEnvResolver();
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
@@ -1518,6 +1519,7 @@ function mapToolArgs(
 
 // Global (not query state):
 let piUI: ExtensionUIContext | null = null;
+let sendSwitchNotice: ((line: string) => void) | undefined;
 let piMode: ExtensionContext["mode"] | null = null;
 const activeQueryContexts = new Set<QueryContext>();
 
@@ -1808,14 +1810,19 @@ function buildMcpServers(
 
 // Scoped to the Pi message, not the long-lived Claude Code query. Frames and
 // completed assistant records repeat cumulative counters for the same API id.
-const requestUsage = new WeakMap<AssistantMessage, Map<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>>();
+const requestUsage = new WeakMap<AssistantMessage, Map<string, { price: Model<any>; input: number; output: number; cacheRead: number; cacheWrite: number }>>();
 
 function updateUsage(output: AssistantMessage, usage: Record<string, number | undefined>, model: Model<any>, requestId = "single"): void {
 	let requests = requestUsage.get(output);
 	if (!requests) requestUsage.set(output, requests = new Map());
 	let request = requests.get(requestId);
 	if (!request) {
-		request = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		// Subscription models register zero prices. For metered callers, price each
+		// leg separately: the refused request and its retry can have different rates.
+		const id = output.responseModel;
+		const price = id && id !== model.id && Object.values(model.cost).some(Boolean)
+			? catalog.find(m => m.id === id) ?? model : model;
+		request = { price, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 		requests.set(requestId, request);
 	}
 	for (const [source, target] of [
@@ -1837,7 +1844,13 @@ function updateUsage(output: AssistantMessage, usage: Record<string, number | un
 	// input/output/cache counters and calculateCost cover ALL requests in this message.
 	const latest = [...requests.values()].at(-1)!;
 	output.usage.totalTokens = latest.input + latest.output + latest.cacheRead + latest.cacheWrite;
-	calculateCost(model, output.usage);
+	const total = output.usage.cost;
+	const fields = ["input", "output", "cacheRead", "cacheWrite", "total"] as const;
+	for (const key of fields) total[key] = 0;
+	for (const leg of requests.values()) {
+		const cost = calculateCost(leg.price, { ...leg, totalTokens: 0, cost: { ...total } });
+		for (const key of fields) total[key] += cost[key];
+	}
 	const promptTokens = output.usage.input + output.usage.cacheRead + output.usage.cacheWrite;
 	const cachePct = promptTokens > 0 ? Math.round(output.usage.cacheRead / promptTokens * 100) : 0;
 	const reasoningText = reasoning != null ? ` reasoning=${reasoning}` : "";
@@ -1976,6 +1989,8 @@ function processStreamEvent(
 		if (c.turnStreamOpen) dropAbandonedStreamBlocks(c, `restreamed as ${event.message?.id}`);
 		c.turnToolCallIds = [];
 		c.turnStreamMessageId = event.message?.id;
+		// Keep model as the selected model: Pi uses it to restore the session.
+		if (event.message?.model) c.turnOutput.responseModel = event.message.model;
 		c.turnStreamOpen = true;
 		c.turnStreamBlockStart = c.turnBlocks.length;
 		if (event.message?.usage) updateUsage(c.turnOutput, event.message.usage, model, c.turnStreamMessageId);
@@ -2054,11 +2069,7 @@ function processStreamEvent(
 
 	if (event?.type === "message_delta") {
 		if (event.delta?.stop_reason === "refusal") {
-			// Claude Code retries the turn once with a note to the model; the retry's
-			// reply follows in this same Pi message. Say so, or the cut looks like a hang.
-			debug("provider: response stopped by a safety classifier (refusal); Claude Code retries once");
-			recordRefusal({ kind: "turn", session: captureSessionId, model: model.id });
-			piUI?.notify("Claude's safety classifier stopped part of this reply. Claude Code retried once without it; check the answer is complete.", "warning");
+			debug("provider: response stopped by a safety classifier (refusal)");
 		}
 		c.turnOutput.stopReason = mapStopReason(event.delta?.stop_reason);
 		if (event.usage) updateUsage(c.turnOutput, event.usage, model, c.turnStreamMessageId);
@@ -2185,6 +2196,7 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 		if (c.turnStreamOpen) dropAbandonedStreamBlocks(c, `non-streaming fallback ${id}`);
 	}
 	c.turnToolCallIds = [];
+	if (assistantMsg.model && c.turnOutput) c.turnOutput.responseModel = assistantMsg.model;
 	debug(`processAssistantMessage fallback: ${assistantMsg.content.length} blocks, types=${assistantMsg.content.map((b: any) => b.type).join(",")}`);
 	for (const block of assistantMsg.content) {
 		if (block.type === "text" && block.text) {
@@ -2267,6 +2279,29 @@ function endInputAfterResult(c: QueryContext): void {
 	c.deferredInputEnd.unref?.();
 }
 
+function reportModelSwitch(
+	message: Extract<SDKMessage, { subtype: "model_refusal_fallback" }>,
+	c: QueryContext,
+	blocks: Map<string, AssistantMessage["content"]>,
+): void {
+	const session = c.piSessionId ?? captureSessionId ?? message.session_id;
+	const { original_model: asked, fallback_model: answering, scope = "session", direction } = message;
+	recordRefusal({ kind: "model_switch", session, asked, answering, scope, direction, category: message.api_refusal_category ?? null });
+
+	const open = openTurnOutput(c);
+	if (scope === "session" && open && message.retracted_message_uuids?.length) {
+		const removed = new Set(message.retracted_message_uuids.flatMap(id => blocks.get(id) ?? []));
+		if (removed.size) open.content = open.content.filter(block => !removed.has(block));
+	}
+	const line = scope === "local"
+		? `Claude Code requested ${asked}; ${answering} answered only this side request. The session model is unchanged.`
+		: `Claude Code requested ${asked}; ${answering} now answers for this Claude Code session.`;
+	piUI?.notify(line, "warning");
+	// Pi flushes context-only messages after tool results. A steer would
+	// start another turn even after a one-shot agent's final answer.
+	if (isOwnPiSession({ sessionId: c.piSessionId ?? undefined })) sendSwitchNotice?.(line);
+}
+
 async function consumeQuery(
 	sdkQuery: ReturnType<typeof query>,
 	customToolNameToPi: Map<string, string>,
@@ -2276,6 +2311,18 @@ async function consumeQuery(
 ): Promise<{ capturedSessionId?: string; lastAssistantUuid?: string }> {
 	let capturedSessionId: string | undefined;
 	let lastAssistantUuid: string | undefined;
+	const notices = new Set<string>();
+	// Only blocks still in the open Pi message are eligible for retraction.
+	const blocks = new Map<string, AssistantMessage["content"]>();
+	let refused = false;
+	let resolved = false;
+	const finishRefusal = () => {
+		if (refused && !resolved) {
+			recordRefusal({ kind: "turn", session: queryCtx.piSessionId ?? captureSessionId ?? capturedSessionId, model: model.id });
+			piUI?.notify("Claude's safety classifier stopped part of this reply. Check the answer is complete.", "warning");
+		}
+		refused = resolved = false;
+	};
 
 	for await (const message of sdkQuery) {
 		if (RECORD_STREAM_PATH) appendFileSync(RECORD_STREAM_PATH, `${JSON.stringify(message)}\n`);
@@ -2290,6 +2337,24 @@ async function consumeQuery(
 		}
 
 		await reportHeldRateLimit(queryCtx, model);
+		// A resolution can precede the last refusal delta or arrive after a tool
+		// call closes Pi's stream. Don't infer a switch from a delta alone.
+		if (message.type === "system" && (message.subtype === "model_refusal_fallback" || message.subtype === "model_refusal_no_fallback")) {
+			if (message.uuid && notices.has(message.uuid)) continue;
+			notices.add(message.uuid);
+			if (message.subtype === "model_refusal_no_fallback") {
+				const session = queryCtx.piSessionId ?? captureSessionId ?? message.session_id;
+				resolved = true;
+				recordRefusal({ kind: "turn", session, model: message.original_model, category: message.api_refusal_category ?? null });
+				continue;
+			}
+			if (message.scope !== "local") resolved = true;
+			reportModelSwitch(message, queryCtx, blocks);
+			continue;
+		}
+		if ((message.type === "assistant" || message.type === "stream_event") && (message.parent_tool_use_id || ("agent_id" in message && message.agent_id))) continue;
+		if (message.type === "stream_event" && message.event.type === "message_delta" && message.event.delta.stop_reason === "refusal") refused = true;
+		if (message.type === "result") finishRefusal();
 		// Everything below the currentPiStream guard is content, which there is
 		// nowhere to put once a turn has ended on a tool call. These three are not
 		// content and must not share that gate:
@@ -2373,10 +2438,20 @@ async function consumeQuery(
 		switch (message.type) {
 			case "stream_event":
 				processStreamEvent(message, customToolNameToPi, model, queryCtx);
+				if (!queryCtx.currentPiStream) blocks.clear();
 				break;
-			case "assistant":
+			case "assistant": {
+				const output = queryCtx.turnOutput;
+				// CC emits a normalized assistant record as each block completes.
+				// Don't assign earlier blocks in the same stream to this UUID.
+				const start = queryCtx.turnSawStreamEvent && message.message.id === queryCtx.turnStreamMessageId
+					? Math.max(queryCtx.turnStreamBlockStart, output.content.length - message.message.content.length)
+					: output.content.length;
 				processAssistantMessage(message, model, customToolNameToPi, queryCtx);
+				if (message.uuid) blocks.set(message.uuid, output.content.slice(start));
+				if (!queryCtx.currentPiStream) blocks.clear();
 				break;
+			}
 			case "result": {
 					// The failure itself was recorded above the guard, along with the served
 					// context window. What is left here is the success path: push the result
@@ -2412,6 +2487,7 @@ async function consumeQuery(
 		}
 	}
 
+	finishRefusal();
 	// DEBUG: trace when consumeQuery exits
 	debug(`consumeQuery: for-await loop exited, wasAborted=${wasAborted()}, capturedSessionId=${capturedSessionId?.slice(0, 8) ?? "none"}`);
 
@@ -2739,6 +2815,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	queryCtx.deferredInputEnd = null;
 	queryCtx.resetTurnState(model);
 	queryCtx.latestCursor = 0;
+	queryCtx.piSessionId = options?.sessionId ?? null;
 
 	const cwd = (options as { cwd?: string } | undefined)?.cwd ?? sessionCwdFor(options?.sessionId);
 	// cliModel is the actual id sent to Claude Code (may carry [1m]); model.id is the
@@ -3387,6 +3464,7 @@ let askClaudeToolName = "AskClaude";
 
 export default function (pi: ExtensionAPI) {
 	emitPiEvent = (channel, data) => pi.events?.emit(channel, data);
+	sendSwitchNotice = line => pi.sendMessage?.({ customType: "claude-bridge:model-switch", content: line, display: false }, { triggerTurn: false });
 	// Disable non-essential Claude Code traffic (update checks, MCP registry, telemetry)
 	process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
 
