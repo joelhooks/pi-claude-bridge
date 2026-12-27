@@ -2297,8 +2297,8 @@ function reportModelSwitch(
 		? `Claude Code requested ${asked}; ${answering} answered only this side request. The session model is unchanged.`
 		: `Claude Code requested ${asked}; ${answering} now answers for this Claude Code session.`;
 	piUI?.notify(line, "warning");
-	// Pi converts a custom steer to a user message at the next boundary, so
-	// even a resumed query sees it without changing the cached prefix.
+	// Pi flushes context-only messages after tool results. A steer would
+	// start another turn even after a one-shot agent's final answer.
 	if (isOwnPiSession({ sessionId: c.piSessionId ?? undefined })) sendSwitchNotice?.(line);
 }
 
@@ -3464,7 +3464,7 @@ let askClaudeToolName = "AskClaude";
 
 export default function (pi: ExtensionAPI) {
 	emitPiEvent = (channel, data) => pi.events?.emit(channel, data);
-	sendSwitchNotice = line => pi.sendMessage?.({ customType: "claude-bridge:model-switch", content: line, display: false }, { deliverAs: "steer" });
+	sendSwitchNotice = line => pi.sendMessage?.({ customType: "claude-bridge:model-switch", content: line, display: false }, { triggerTurn: false });
 	// Disable non-essential Claude Code traffic (update checks, MCP registry, telemetry)
 	process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
 

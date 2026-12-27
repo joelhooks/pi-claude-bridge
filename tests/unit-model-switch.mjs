@@ -47,7 +47,7 @@ for (const scope of ["session", undefined]) it(`reports one switch (${scope ?? "
 	assert.equal(output.usage.cost.input, 1 + getModels("anthropic").find(m => m.id === fallback).cost.input / 1e6);
 	assert.equal(warnings.length, 1);
 	assert.match(warnings[0], /claude-opus-5-5.*claude-sonnet-4-6.*session/);
-	assert.deepEqual(sent, [{ message: { customType: "claude-bridge:model-switch", display: false, content: warnings[0] }, options: { deliverAs: "steer" } }]);
+	assert.deepEqual(sent, [{ message: { customType: "claude-bridge:model-switch", display: false, content: warnings[0] }, options: { triggerTurn: false } }]);
 	assert.deepEqual(logs().slice(offset).map(({ t, ...row }) => row), [{ kind: "model_switch", session: "session", asked: model.id, answering: fallback, scope: "session", direction: "retry", category: "example" }]);
 });
 it("does not rewrite delivered content when the switch arrives after a tool boundary", async () => {
