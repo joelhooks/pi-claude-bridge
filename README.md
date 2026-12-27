@@ -195,6 +195,8 @@ Requires the following in `~/.pi/agent/subagents.json`:
 
 ## Known issues
 
+**Model switches after a refusal.** Pi keeps the selected `model` and records the answering `responseModel` on each reply. The bridge warns you and the agent whether the switch affects the Claude Code session or just one side request, and logs metadata only in `claude-bridge/refusals.jsonl`.
+
 **A session rebuild re-sends the whole conversation.** The bridge rewrites Claude Code's session from pi's history whenever the two diverge — after an abort, `/compact`, tree navigation, an API error, or on returning to a session — and the next request usually misses the prompt cache for everything past the system prompt. Abort-heavy sessions cost noticeably more.
 
 **Files Claude Code edits are not carried across a rebuild.** The edit itself survives in the history as a tool call and result — what's lost is the post-edit file snapshot. `@file` expansions *are* carried.
