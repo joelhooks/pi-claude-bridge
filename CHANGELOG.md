@@ -2,6 +2,13 @@
 
 ## UNRELEASED
 
+- **Fix: text in a prompt can't attach local files or trigger Claude Code's other shortcuts** — prompts often quote text from elsewhere, and Claude Code acted on that text by itself: it attached a named file with no tool call, told the model to read a named path or invoke a named agent, loaded a skill named after a slash, and ran slash commands without asking the model. File mentions, agent mentions, slash commands, skills and thinking keywords in a prompt are now plain text on every route (live turns, forked and one-shot summaries, AskClaude).
+  - Every opening prompt is marked `client_composed`, so Claude Code takes its text as written. With the bundled Claude Code, the rest of the request stays the same.
+  - `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1` is set for every Claude Code child as a second layer. Process env, `provider.env` and user or project Claude Code settings can't turn it off; setting it in `provider.env` stays harmless. Pi's own file attachments are unchanged.
+  - A message that starts with a slash and is sent while a turn is running is marked too. Before, Claude Code held it until the turn ended and then ran it as a command. Now it reaches the model during the turn, in the system role unless it has an image, labelled as a new message from the user. Other messages sent during a turn are unchanged: user role since Claude Code 2.1.332, system role for text in the bundled version.
+  - Still open: a message that doesn't start with a slash and arrives too late for the turn becomes a turn of its own, where a mention or thinking keyword still adds Claude Code's note. File contents stay out.
+  - Claude Code before 2.1.248 ignores the mark. 2.1.248 to 2.1.280 leaves the tool search listing out of a marked first request, and 2.1.268 to 2.1.280 also leaves out the whole environment block.
+
 - **Fix: report Claude Code model switches** — record the answering model on each Pi reply, tell the user and agent when Claude Code falls back after a refusal, and log the scope and category.
 
 - **Add: optional parent session header** — set `CLAUDE_BRIDGE_PARENT_SESSION_HEADER=X-Example-Parent-Session` to let a proxy reuse the previous Claude session's account on rotated rebuilds and forks. Off by default.

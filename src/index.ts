@@ -3,7 +3,7 @@ import * as piAi from "@earendil-works/pi-ai";
 import { getModels } from "@earendil-works/pi-ai/compat";
 import { buildSessionContext, compact, convertToLlm, serializeConversation, generateBranchSummary, keyHint, type BranchSummaryResult, type BuildSystemPromptOptions, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { BASE_URL_VAR, connectionHint, parseBaseUrl, withBaseUrl } from "./base-url.js";
-import { query as agentQuery, type EffortLevel, type HookCallback, type SDKMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { query as agentQuery, type EffortLevel, type HookCallback, type Options, type SDKMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import type { Base64ImageSource, ContentBlockParam } from "@anthropic-ai/sdk/resources";
 import { Type } from "typebox";
 import { Text } from "@earendil-works/pi-tui";
@@ -79,9 +79,14 @@ const RECORD_STREAM_PATH = process.env.CLAUDE_BRIDGE_RECORD_STREAM;
 //   out of a pi session, which serves its own tools.
 // - DISABLE_AUTO_COMPACT=1: pi owns compaction; CC compacting its own copy would
 //   diverge from pi's history, which is the source of truth for every rebuild.
+// - CLAUDE_CODE_DISABLE_FILE_MENTIONS=1: text in a prompt can name local files, and
+//   CC attaches a named file by itself, with no tool call. Prompts quote text from
+//   elsewhere, so that text could pull a local file into the conversation. Pi has
+//   its own way to attach files. query() repeats this one in the inline settings.
 const CC_CHILD_ENV = {
 	ENABLE_CLAUDEAI_MCP_SERVERS: "0",
 	DISABLE_AUTO_COMPACT: "1",
+	CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
 } as const;
 
 /** Defaults precede provider.env; safety controls are applied separately. */
@@ -1373,7 +1378,15 @@ let queryImpl = agentQuery;
 
 // One boundary for live turns, AskClaude and both kinds of summary.
 function query(request: Parameters<typeof agentQuery>[0], parentSessionId?: string): ReturnType<typeof agentQuery> {
-	let options = baseUrl ? withBaseUrl(request.options, baseUrl) : request.options;
+	// CC applies user settings.json env over its process env, so that file alone
+	// could turn file mentions back on. Inline settings beat it.
+	const settings = request.options?.settings as Exclude<Options["settings"], string>;
+	let options: Options = { ...request.options, settings: { ...settings, env: {
+		...settings?.env, CLAUDE_CODE_DISABLE_FILE_MENTIONS: CC_CHILD_ENV.CLAUDE_CODE_DISABLE_FILE_MENTIONS,
+	} } };
+	// A string prompt is taken as written, as userMessage() marks a streamed one.
+	if (typeof request.prompt === "string") options.verbatimPrompts = true;
+	if (baseUrl) options = withBaseUrl(options, baseUrl);
 	// Another extension may opt in after this module loads.
 	const name = process.env.CLAUDE_BRIDGE_PARENT_SESSION_HEADER;
 	if (name && (!/^X-[A-Za-z0-9][A-Za-z0-9-]{0,62}$/i.test(name) || name.toLowerCase() === "x-api-key")) {

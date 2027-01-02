@@ -91,12 +91,33 @@ export function makePromptStream(): PromptStream {
 }
 
 /** `uuid` is deliberately omitted: we need no dedup, and supplying one makes
- *  CC's stdin loop do a session lookup on the message. */
+ *  CC's stdin loop do a session lookup on the message.
+ *
+ *  An opening prompt (no priority) carries `client_composed`, so CC takes its text
+ *  as written. Otherwise a name after an at sign adds a system note telling the
+ *  model to read that file, an agent's name adds one to invoke that agent, and a
+ *  leading slash runs a CC command.
+ *
+ *  Ordinary steers stay unmarked: on some CC versions the field moves a mid-turn
+ *  steer from the user role to the system role. A steer CC takes for a slash
+ *  command needs it, or CC holds it until the turn ends and then runs it. */
 export function userMessage(content: SDKUserMessage["message"]["content"], priority?: SDKUserMessage["priority"]): SDKUserMessage {
 	return {
 		type: "user",
 		message: { role: "user", content } as SDKUserMessage["message"],
 		parent_tool_use_id: null,
 		...(priority ? { priority } : {}),
+		...(!priority || looksLikeSlashCommand(content) ? { client_composed: true } : {}),
 	};
+}
+
+/** Whether CC would hold a queued message back as a slash command: its last block
+ *  is text that starts with a slash, whitespace aside. tests/unit-file-mentions.mjs
+ *  checks this against the bundled CC. Held: a slash first, after a line break, or
+ *  in a text block after an image. Not held: a slash on a later line, or in a text
+ *  block before an image. */
+function looksLikeSlashCommand(content: SDKUserMessage["message"]["content"]): boolean {
+	const last = typeof content === "string" ? content : content.at(-1);
+	const text = typeof last === "string" ? last : last?.type === "text" ? last.text : "";
+	return text.trim().startsWith("/");
 }

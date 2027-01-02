@@ -68,6 +68,21 @@ describe("makePromptStream", () => {
 		assert.equal(msg.uuid, undefined);
 	});
 
+	it("marks an opening prompt as composed by the client", () => {
+		assert.equal(userMessage([{ type: "text", text: "opening" }]).client_composed, true);
+	});
+
+	it("marks a steer only when Claude Code would hold it as a slash command", () => {
+		const t = (text) => ({ type: "text", text });
+		const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "" } };
+		for (const held of [[t("/name")], [t("  /name")], [t("\n\n/name")], [t("/")], [image, t("/name")], [t("words"), image, t("/name")], "/name"]) {
+			assert.equal(userMessage(held, "next").client_composed, true, JSON.stringify(held));
+		}
+		for (const steered of [[t("words")], [t("words /name")], [t("words\n/name")], [t("/name"), image], [t("/name"), image, t("words")], [image], [], "words"]) {
+			assert.ok(!("client_composed" in userMessage(steered, "next")), JSON.stringify(steered));
+		}
+	});
+
 	it("rejects a push after end instead of hanging", async () => {
 		const ps = makePromptStream();
 		const pumping = pump(ps.stream, () => {});
