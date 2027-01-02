@@ -2,6 +2,8 @@
 
 ## UNRELEASED
 
+- **Fix: text in a prompt can't attach local files** — text in a prompt can name local files, and Claude Code attached a named file by itself, with no tool call. The bridge now sets `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1` for every Claude Code child (live turns, forked and one-shot summaries, AskClaude). Process env, `provider.env` and user or project Claude Code settings can't turn it off; setting it in `provider.env` stays harmless. Pi's own file attachments are unchanged.
+
 - **Fix: report Claude Code model switches** — record the answering model on each Pi reply, tell the user and agent when Claude Code falls back after a refusal, and log the scope and category.
 
 - **Add: optional parent session header** — set `CLAUDE_BRIDGE_PARENT_SESSION_HEADER=X-Example-Parent-Session` to let a proxy reuse the previous Claude session's account on rotated rebuilds and forks. Off by default.

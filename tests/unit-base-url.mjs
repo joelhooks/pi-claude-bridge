@@ -93,7 +93,7 @@ for (const [name, value] of [["unset", undefined], ["empty", ""], ["override", u
 		for (const [i, options] of calls.entries()) {
 			const expected = { autoMemoryEnabled: false, claudeMdExcludes: ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"] };
 			if (i < 2) expected.includeGitInstructions = false;
-			if (value) expected.env = { ANTHROPIC_BASE_URL: value };
+			expected.env = { CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1", ...(value ? { ANTHROPIC_BASE_URL: value } : {}) };
 			assert.equal(JSON.stringify(options.settings), JSON.stringify(expected));
 			assert.equal(options.env.PROBE, "yes");
 			assert.equal(options.env.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h");
