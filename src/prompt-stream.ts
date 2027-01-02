@@ -96,13 +96,26 @@ export function makePromptStream(): PromptStream {
  *  An opening prompt (no priority) carries `client_composed`, so CC takes its text
  *  as written. Otherwise a name after an at sign adds a system note telling the
  *  model to read that file, an agent's name adds one to invoke that agent, and a
- *  leading slash runs a CC command. Steers stay unmarked: on some CC versions the
- *  field moves a mid-turn steer from the user role to the system role. */
+ *  leading slash runs a CC command.
+ *
+ *  Ordinary steers stay unmarked: on some CC versions the field moves a mid-turn
+ *  steer from the user role to the system role. A steer CC takes for a slash
+ *  command needs it, or CC holds it until the turn ends and then runs it. */
 export function userMessage(content: SDKUserMessage["message"]["content"], priority?: SDKUserMessage["priority"]): SDKUserMessage {
 	return {
 		type: "user",
 		message: { role: "user", content } as SDKUserMessage["message"],
 		parent_tool_use_id: null,
-		...(priority ? { priority } : { client_composed: true }),
+		...(priority ? { priority } : {}),
+		...(!priority || looksLikeSlashCommand(content) ? { client_composed: true } : {}),
 	};
+}
+
+/** CC's own test for holding a queued message back as a slash command: the last
+ *  block is text and starts with a slash, whitespace aside. Measured on 2.1.321
+ *  and 2.1.358; tests/unit-file-mentions.mjs pins it. */
+function looksLikeSlashCommand(content: SDKUserMessage["message"]["content"]): boolean {
+	const last = typeof content === "string" ? content : content.at(-1);
+	const text = typeof last === "string" ? last : last?.type === "text" ? last.text : "";
+	return text.trim().startsWith("/");
 }

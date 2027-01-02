@@ -20,21 +20,32 @@ const cwd = join(root, "project");
 mkdirSync(join(cwd, ".pi"), { recursive: true });
 mkdirSync(join(root, "claude"));
 
+const sse = (events) => events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
 // Answers every message "OK", so a session can go on to a later turn.
-const OK = [
+const OK = sse([
 	{ type: "message_start", message: { id: "msg_recorded", type: "message", role: "assistant", model: "claude-opus-5-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } },
 	{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
 	{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "OK" } },
 	{ type: "content_block_stop", index: 0 },
 	{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
 	{ type: "message_stop" },
-].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+]);
+const CALL_READ = sse([
+	{ type: "message_start", message: { id: "msg_call", type: "message", role: "assistant", model: "claude-opus-5-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } },
+	{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_recorded", name: "mcp__custom-tools__read", input: {} } },
+	{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } },
+	{ type: "content_block_stop", index: 0 },
+	{ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } },
+	{ type: "message_stop" },
+]);
+/** Answers to give before falling back to "OK". */
+const answers = [];
 const requests = [];
 const server = createServer(async (req, res) => {
 	let body = "";
 	for await (const chunk of req) body += chunk;
 	requests.push(body);
-	if (req.url.split("?")[0] === "/v1/messages") res.writeHead(200, { "Content-Type": "text/event-stream" }).end(OK);
+	if (req.url.split("?")[0] === "/v1/messages") res.writeHead(200, { "Content-Type": "text/event-stream" }).end(answers.shift() ?? OK);
 	else res.writeHead(404).end();
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -342,6 +353,66 @@ describe("an opening prompt is taken as written, through the real Claude Code", 
 			assert.ok(messageText(bodies[0]).includes(`Primary working directory: ${cwd}`), "no environment block");
 		});
 	}
+
+	describe("and so is a steer that starts with a slash", () => {
+		const SKILL_TEXT = "invented-skill-text-51c9";
+		const image = { type: "image", mimeType: "image/png",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==" };
+		beforeEach(() => {
+			configure({});
+			const skill = join(root, "claude", "skills", "invented-skill");
+			mkdirSync(skill, { recursive: true });
+			writeFileSync(join(skill, "SKILL.md"), `---\nname: invented-skill\ndescription: Invented.\n---\n${SKILL_TEXT}\n`);
+		});
+		afterEach(() => rmSync(join(root, "claude", "skills"), { recursive: true }));
+
+		/** Steers a turn while its tool runs. Returns the request that carries the
+		 *  tool's result, then any that follow once Claude Code is done. */
+		const steered = async (steer) => {
+			bridge.resetSharedSession();
+			const context = { ...contextFor("use the tool"), tools };
+			const bodies = await record(async () => {
+				answers.push(CALL_READ);
+				const reply = await live(context);
+				assert.equal(reply.stopReason, "toolUse");
+				const messages = [...context.messages, reply,
+					{ role: "toolResult", toolCallId: reply.content.find((block) => block.type === "toolCall").id, toolName: "read", content: [{ type: "text", text: "done" }], isError: false, timestamp: 2 },
+					{ role: "user", content: steer, timestamp: 3 }];
+				await live({ ...context, messages });
+				// A held message runs milliseconds after the turn's result.
+				await new Promise((resolve) => setTimeout(resolve, 1000));
+			});
+			return bodies.slice(1);
+		};
+
+		for (const [what, steer, text] of [
+			["a skill's name", "/invented-skill"],
+			["a skill's name after an image", [image, { type: "text", text: "/invented-skill" }], "/invented-skill"],
+			["a Claude Code command", "/context"],
+			["a file path", "/data/notes.txt is what it says"],
+			["a slash after a line break", "\n/data/notes.txt is what it says", "/data/notes.txt is what it says"],
+		]) it(`when it is ${what}`, { timeout: 60_000 }, async () => {
+			unmark();
+			const [midTurn, ...later] = await steered(steer);
+			assert.ok(!messageText(midTurn).includes(text ?? steer), "Claude Code no longer holds this steer; this test proves nothing");
+			if (what.startsWith("a skill")) assert.ok(later.some((body) => body.includes(SKILL_TEXT)), "Claude Code no longer loads the skill");
+			bridge.setQuery(null);
+			const bodies = await steered(steer);
+			assert.equal(bodies.length, 1, "the steer ran as a turn of its own");
+			assert.ok(messageText(bodies[0]).includes(`\\n${text ?? steer}`), "the steer did not reach the model mid-turn");
+			assert.ok(!bodies[0].includes(SKILL_TEXT), "the skill's text is in a request");
+			if (Array.isArray(steer)) assert.ok(bodies[0].includes(image.data), "the steer lost its image");
+		});
+
+		it("while an ordinary steer stays as it was", { timeout: 60_000 }, async () => {
+			unmark();
+			const before = await steered("ordinary words, and/or a slash");
+			assert.equal(before.length, 1);
+			assert.ok(messageText(before[0]).includes("ordinary words, and/or a slash"));
+			bridge.setQuery(null);
+			assert.deepEqual(await steered("ordinary words, and/or a slash"), before);
+		});
+	});
 
 	it("keeps an image in the prompt", { timeout: 60_000 }, async () => {
 		configure({});
