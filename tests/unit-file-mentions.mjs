@@ -1,15 +1,18 @@
 /**
  * Text in a prompt can name local files, and Claude Code attaches a named file
  * by itself, with no tool call. Prompts quote text from elsewhere, so the bridge
- * turns that off for every child. The last tests run the real Claude Code
- * against a local recorder, with a dummy key; nothing reaches the API.
+ * turns that off for every child. It also marks each opening prompt as composed
+ * by the client, so Claude Code adds no note and runs no shortcut for its text.
+ * Most of these tests run the real Claude Code against a local recorder, with a
+ * dummy key; nothing reaches the API.
  */
-import { after, afterEach, describe, it } from "node:test";
+import { after, afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { query } from "@anthropic-ai/claude-agent-sdk";
 
 const SWITCH = "CLAUDE_CODE_DISABLE_FILE_MENTIONS";
 const root = mkdtempSync(join(tmpdir(), "file-mentions-"));
@@ -67,6 +70,14 @@ after(() => {
 	rmSync(root, { recursive: true, force: true });
 });
 
+/** Sends what the bridge sends, without the mark on opening prompts. */
+const unmark = () => bridge.setQuery(({ prompt, options }) => {
+	async function* unmarked() {
+		for await (const { client_composed: _mark, ...message } of prompt) yield message;
+	}
+	return query({ prompt: typeof prompt === "string" ? prompt : unmarked(), options: { ...options, verbatimPrompts: false } });
+});
+
 describe("file mentions switch in the child environment", () => {
 	for (const { name, env, inherited, header } of [
 		{ name: "without provider.env" },
@@ -114,6 +125,9 @@ describe("file mentions switch in the child environment", () => {
 });
 
 describe("a prompt naming a local file, through the real Claude Code", () => {
+	// The mark alone keeps the file out too. Take it off, so the switch is what's tested.
+	beforeEach(unmark);
+
 	const marker = "invented-file-content-7f3a";
 	const file = join(cwd, "invented.txt");
 	writeFileSync(file, `${marker}\n`);
@@ -193,4 +207,149 @@ describe("a prompt naming a local file, through the real Claude Code", () => {
 			});
 		}
 	}
+});
+
+describe("an opening prompt is taken as written, through the real Claude Code", () => {
+	const named = join(cwd, "named.txt");
+	writeFileSync(named, "");
+	const shortcuts = ["Someone wrote: see", `@${named}`, "and", "@someword", "and ask", "@agent-Explore"].join(" ");
+	// \S stands for the at sign.
+	const NOTE = /The user \S-mentioned (.*?)\. File contents are not attached .*?before responding\.(\\n\\n)?/;
+	const AGENT_LINE = /desire to invoke the agent/;
+	const tools = ["read", "warehouse_stock_lookup"].map((name) => ({ name, description: `${name} tool`,
+		parameters: { type: "object", properties: { q: { type: "string" } } } }));
+
+	/** The message requests `send` causes, without random ids. */
+	const record = async (send) => {
+		requests.length = 0;
+		await send();
+		return requests.splice(0).filter((body) => body.startsWith("{") && JSON.parse(body).stream)
+			.map((body) => body.replace(/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/g, "ID"));
+	};
+	const live = (context) => bridge.streamClaudeAgentSdk(model, context, { cwd }).result();
+	const messageText = (body) => JSON.stringify(JSON.parse(body).messages);
+	const userContent = (body) => JSON.parse(body).messages.findLast((message) => message.role === "user").content;
+
+	const routes = {
+		"live turn": (text) => live(contextFor(text)),
+		"one-shot summary": (text) => bridge.isolatedStreamFn(model, contextFor(text), { cwd, cacheRetention: "none" }).result(),
+		"call to AskClaude": async (text) => {
+			const previous = process.cwd();
+			process.chdir(cwd);
+			try { await bridge.promptAndWait(text, "none", new Map(), undefined, { isolated: true, appendSkills: false }); }
+			finally { process.chdir(previous); }
+		},
+		"forked summary": async (text) => {
+			const context = contextFor("plain");
+			const messages = [...context.messages, await live(context), { role: "user", content: text, timestamp: 3 }];
+			requests.length = 0;
+			await bridge.streamClaudeAgentSdk(model, { ...context, messages }, { cwd, headers: { "x-claude-bridge-fork": "1" } }).result();
+		},
+	};
+	for (const [route, send] of Object.entries(routes)) {
+		it(`adds no note for a path or a word, and no agent line, on a ${route}`, { timeout: 60_000 }, async () => {
+			configure({});
+			unmark();
+			const [before] = await record(() => send(shortcuts));
+			const note = NOTE.exec(before)?.[1];
+			assert.ok(note?.includes(named) && note.includes("someword"), "Claude Code no longer adds the note; this test proves nothing");
+			assert.match(before, AGENT_LINE);
+			bridge.setQuery(null);
+			bridge.resetSharedSession();
+			const [body] = await record(() => send(shortcuts));
+			assert.ok(messageText(body).includes(shortcuts), "the prompt did not arrive as written");
+			assert.doesNotMatch(body, NOTE);
+			assert.doesNotMatch(body, AGENT_LINE);
+		});
+
+		it(`loads no skill when a prompt is only its name after a slash, on a ${route}`, { timeout: 60_000 }, async (t) => {
+			configure({});
+			const skill = join(root, "claude", "skills", "invented-skill");
+			mkdirSync(skill, { recursive: true });
+			writeFileSync(join(skill, "SKILL.md"), "---\nname: invented-skill\ndescription: Invented.\n---\ninvented-skill-text-51c9\n");
+			t.after(() => rmSync(skill, { recursive: true }));
+			unmark();
+			assert.ok((await record(() => send("/invented-skill"))).some((body) => body.includes("invented-skill-text-51c9")),
+				"Claude Code no longer loads the skill; this test proves nothing");
+			bridge.setQuery(null);
+			bridge.resetSharedSession();
+			const bodies = await record(() => send("/invented-skill"));
+			assert.ok(bodies.length && bodies.every((body) => !body.includes("invented-skill-text-51c9")), "the skill's text is in a request");
+			const content = userContent(bodies.at(-1));
+			assert.equal(typeof content === "string" ? content : content.at(-1).text, "/invented-skill");
+		});
+	}
+
+	// The SDK documents that the mark also drops the tool listing and other context
+	// from the first request. The bundled Claude Code doesn't; fail if that changes.
+	describe("and the note is the only difference in the request", () => {
+		const prompt = ["Someone wrote: see", `@${named}`, "please"].join(" ");
+		const bothWays = async (send) => {
+			unmark();
+			const before = await record(send);
+			bridge.setQuery(null);
+			bridge.resetSharedSession();
+			const after = await record(send);
+			assert.equal(before.length, 1);
+			assert.match(before[0], NOTE);
+			assert.deepEqual(after, [before[0].replace(NOTE, "")]);
+			assert.ok(messageText(after[0]).includes(`Primary working directory: ${cwd}`), "no environment block");
+			return after[0];
+		};
+
+		it("on a first turn with deferred tools", { timeout: 60_000 }, async () => {
+			configure({ toolSearch: true });
+			const body = await bothWays(() => live({ ...contextFor(prompt), tools }));
+			assert.match(messageText(body), /available via ToolSearch.*warehouse_stock_lookup/, "the deferred tools are not listed");
+		});
+
+		it("on a turn with text from a hook", { timeout: 60_000 }, async (t) => {
+			configure({});
+			const file = join(root, "claude", "settings.json");
+			writeFileSync(file, JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo text-from-a-hook" }] }] } }));
+			t.after(() => rmSync(file));
+			assert.match(messageText(await bothWays(() => live({ ...contextFor(prompt), tools }))), /text-from-a-hook/);
+		});
+
+		it("on a resume of a session started without the mark", { timeout: 60_000 }, async () => {
+			configure({});
+			const resumed = async (marked) => {
+				bridge.resetSharedSession();
+				unmark();
+				const context = { ...contextFor(prompt), tools };
+				let reply;
+				const [first] = await record(async () => { reply = await live(context); });
+				const session = bridge.getSharedSession().sessionId;
+				if (marked) bridge.setQuery(null);
+				const messages = [...context.messages, reply, { role: "user", content: "go on", timestamp: 2 }];
+				const [second] = await record(() => live({ ...context, messages }));
+				assert.equal(bridge.getSharedSession().sessionId, session, "the second turn did not resume the session");
+				assert.match(first, NOTE);
+				return second;
+			};
+			const before = await resumed(false);
+			assert.match(before, NOTE, "the first turn's note is part of the history");
+			assert.equal(await resumed(true), before);
+		});
+	});
+
+	for (const [what, text] of [["a Claude Code command", "/context is how this sentence starts"], ["a file path", "/data/notes.txt is what it says"]]) {
+		it(`sends a prompt starting with ${what} to the model`, { timeout: 60_000 }, async () => {
+			configure({});
+			const bodies = await record(() => live(contextFor(text)));
+			assert.equal(bodies.length, 1);
+			assert.deepEqual(userContent(bodies[0]).map((block) => block.text), [text]);
+			assert.ok(messageText(bodies[0]).includes(`Primary working directory: ${cwd}`), "no environment block");
+		});
+	}
+
+	it("keeps an image in the prompt", { timeout: 60_000 }, async () => {
+		configure({});
+		const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+		const content = [{ type: "text", text: "look at this" }, { type: "image", mimeType: "image/png", data }];
+		const [body] = await record(() => live(contextFor(content)));
+		const blocks = userContent(body);
+		assert.equal(blocks.find((block) => block.type === "text")?.text, "look at this");
+		assert.deepEqual(blocks.find((block) => block.type === "image")?.source, { type: "base64", media_type: "image/png", data });
+	});
 });

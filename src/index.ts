@@ -1384,6 +1384,8 @@ function query(request: Parameters<typeof agentQuery>[0], parentSessionId?: stri
 	let options: Options = { ...request.options, settings: { ...settings, env: {
 		...settings?.env, CLAUDE_CODE_DISABLE_FILE_MENTIONS: CC_CHILD_ENV.CLAUDE_CODE_DISABLE_FILE_MENTIONS,
 	} } };
+	// A string prompt is taken as written, as userMessage() marks a streamed one.
+	if (typeof request.prompt === "string") options.verbatimPrompts = true;
 	if (baseUrl) options = withBaseUrl(options, baseUrl);
 	// Another extension may opt in after this module loads.
 	const name = process.env.CLAUDE_BRIDGE_PARENT_SESSION_HEADER;

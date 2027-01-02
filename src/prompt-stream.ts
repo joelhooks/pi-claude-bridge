@@ -91,12 +91,18 @@ export function makePromptStream(): PromptStream {
 }
 
 /** `uuid` is deliberately omitted: we need no dedup, and supplying one makes
- *  CC's stdin loop do a session lookup on the message. */
+ *  CC's stdin loop do a session lookup on the message.
+ *
+ *  An opening prompt (no priority) carries `client_composed`, so CC takes its text
+ *  as written. Otherwise a name after an at sign adds a system note telling the
+ *  model to read that file, an agent's name adds one to invoke that agent, and a
+ *  leading slash runs a CC command. Steers stay unmarked: on some CC versions the
+ *  field moves a mid-turn steer from the user role to the system role. */
 export function userMessage(content: SDKUserMessage["message"]["content"], priority?: SDKUserMessage["priority"]): SDKUserMessage {
 	return {
 		type: "user",
 		message: { role: "user", content } as SDKUserMessage["message"],
 		parent_tool_use_id: null,
-		...(priority ? { priority } : {}),
+		...(priority ? { priority } : { client_composed: true }),
 	};
 }

@@ -68,6 +68,11 @@ describe("makePromptStream", () => {
 		assert.equal(msg.uuid, undefined);
 	});
 
+	it("marks an opening prompt as composed by the client, but not a steer", () => {
+		assert.equal(userMessage([{ type: "text", text: "opening" }]).client_composed, true);
+		assert.ok(!("client_composed" in userMessage([{ type: "text", text: "steer" }], "next")));
+	});
+
 	it("rejects a push after end instead of hanging", async () => {
 		const ps = makePromptStream();
 		const pumping = pump(ps.stream, () => {});
