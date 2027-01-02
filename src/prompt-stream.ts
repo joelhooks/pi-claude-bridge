@@ -111,9 +111,11 @@ export function userMessage(content: SDKUserMessage["message"]["content"], prior
 	};
 }
 
-/** CC's own test for holding a queued message back as a slash command: the last
- *  block is text and starts with a slash, whitespace aside. Measured on 2.1.321
- *  and 2.1.358; tests/unit-file-mentions.mjs pins it. */
+/** Whether CC would hold a queued message back as a slash command: its last block
+ *  is text that starts with a slash, whitespace aside. tests/unit-file-mentions.mjs
+ *  checks this against the bundled CC. Held: a slash first, after a line break, or
+ *  in a text block after an image. Not held: a slash on a later line, or in a text
+ *  block before an image. */
 function looksLikeSlashCommand(content: SDKUserMessage["message"]["content"]): boolean {
 	const last = typeof content === "string" ? content : content.at(-1);
 	const text = typeof last === "string" ? last : last?.type === "text" ? last.text : "";

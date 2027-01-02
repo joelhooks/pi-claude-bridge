@@ -2,7 +2,8 @@
  * Text in a prompt can name local files, and Claude Code attaches a named file
  * by itself, with no tool call. Prompts quote text from elsewhere, so the bridge
  * turns that off for every child. It also marks each opening prompt as composed
- * by the client, so Claude Code adds no note and runs no shortcut for its text.
+ * by the client, so Claude Code adds no note and runs no shortcut for its text,
+ * and each steer that Claude Code would take for a slash command.
  * Most of these tests run the real Claude Code against a local recorder, with a
  * dummy key; nothing reaches the API.
  */
@@ -38,15 +39,17 @@ const CALL_READ = sse([
 	{ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } },
 	{ type: "message_stop" },
 ]);
-/** Answers to give before falling back to "OK". */
+/** Answers to give before falling back to "OK": a body, or a function returning one. */
 const answers = [];
 const requests = [];
 const server = createServer(async (req, res) => {
 	let body = "";
 	for await (const chunk of req) body += chunk;
 	requests.push(body);
-	if (req.url.split("?")[0] === "/v1/messages") res.writeHead(200, { "Content-Type": "text/event-stream" }).end(answers.shift() ?? OK);
-	else res.writeHead(404).end();
+	if (req.url.split("?")[0] === "/v1/messages") {
+		const answer = answers.shift() ?? OK;
+		res.writeHead(200, { "Content-Type": "text/event-stream" }).end(typeof answer === "function" ? await answer() : answer);
+	} else res.writeHead(404).end();
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${server.address().port}`;
@@ -99,16 +102,17 @@ describe("file mentions switch in the child environment", () => {
 		{ name: "with an inherited 0 and a provider.env", env: { PROBE: "yes" }, inherited: "0" },
 		// This one makes query() rewrite the environment once more.
 		{ name: "with a parent session header", header: "X-Example-Parent-Session" },
-	]) it(`stays on for a turn, a fork, AskClaude and a one-shot summary ${name}`, async () => {
+	]) it(`stays on, and only string prompts are verbatim, for a turn, a fork, AskClaude and a one-shot summary ${name}`, async () => {
 		if (inherited !== undefined) process.env[SWITCH] = inherited;
 		if (header) process.env.CLAUDE_BRIDGE_PARENT_SESSION_HEADER = header;
 		configure({ env });
 		// AskClaude takes its directory from the process.
 		const previous = process.cwd();
 		process.chdir(cwd);
-		const calls = [];
-		bridge.setQuery(({ options }) => {
+		const calls = [], prompts = [];
+		bridge.setQuery(({ prompt, options }) => {
 			calls.push(options);
+			prompts.push(typeof prompt);
 			const q = (async function* () {
 				yield { type: "system", subtype: "init", session_id: "00000000-0000-4000-8000-000000000001" };
 				yield { type: "result", subtype: "success", is_error: false, result: "OK" };
@@ -128,6 +132,9 @@ describe("file mentions switch in the child environment", () => {
 		}
 		assert.equal(calls.length, 4);
 		assert.equal(calls[1].forkSession, true);
+		// Streamed messages carry their own mark; the option would mark every steer too.
+		assert.deepEqual(prompts, ["object", "object", "string", "string"]);
+		assert.deepEqual(calls.map((options) => options.verbatimPrompts), [undefined, undefined, true, true]);
 		assert.deepEqual(calls.map((options) => options.env[SWITCH]), ["1", "1", "1", "1"]);
 		assert.deepEqual(calls.map((options) => options.settings.env[SWITCH]), ["1", "1", "1", "1"]);
 		assert.equal(Boolean(calls[1].env.ANTHROPIC_CUSTOM_HEADERS?.startsWith(`${header}: `)), Boolean(header));
@@ -223,10 +230,11 @@ describe("a prompt naming a local file, through the real Claude Code", () => {
 describe("an opening prompt is taken as written, through the real Claude Code", () => {
 	const named = join(cwd, "named.txt");
 	writeFileSync(named, "");
-	const shortcuts = ["Someone wrote: see", `@${named}`, "and", "@someword", "and ask", "@agent-Explore"].join(" ");
+	const shortcuts = ["Someone wrote: see", `@${named}`, "and", "@someword", "and ask", "@agent-Explore", "and", `ultra${"think"}`].join(" ");
 	// \S stands for the at sign.
 	const NOTE = /The user \S-mentioned (.*?)\. File contents are not attached .*?before responding\.(\\n\\n)?/;
 	const AGENT_LINE = /desire to invoke the agent/;
+	const THINKING_LINE = /requesting deeper reasoning on this turn/;
 	const tools = ["read", "warehouse_stock_lookup"].map((name) => ({ name, description: `${name} tool`,
 		parameters: { type: "object", properties: { q: { type: "string" } } } }));
 
@@ -258,19 +266,21 @@ describe("an opening prompt is taken as written, through the real Claude Code", 
 		},
 	};
 	for (const [route, send] of Object.entries(routes)) {
-		it(`adds no note for a path or a word, and no agent line, on a ${route}`, { timeout: 60_000 }, async () => {
+		it(`adds no note for a path or a word, and no agent or thinking line, on a ${route}`, { timeout: 60_000 }, async () => {
 			configure({});
 			unmark();
 			const [before] = await record(() => send(shortcuts));
 			const note = NOTE.exec(before)?.[1];
 			assert.ok(note?.includes(named) && note.includes("someword"), "Claude Code no longer adds the note; this test proves nothing");
 			assert.match(before, AGENT_LINE);
+			assert.match(before, THINKING_LINE);
 			bridge.setQuery(null);
 			bridge.resetSharedSession();
 			const [body] = await record(() => send(shortcuts));
 			assert.ok(messageText(body).includes(shortcuts), "the prompt did not arrive as written");
 			assert.doesNotMatch(body, NOTE);
 			assert.doesNotMatch(body, AGENT_LINE);
+			assert.doesNotMatch(body, THINKING_LINE);
 		});
 
 		it(`loads no skill when a prompt is only its name after a slash, on a ${route}`, { timeout: 60_000 }, async (t) => {
@@ -367,20 +377,21 @@ describe("an opening prompt is taken as written, through the real Claude Code", 
 		afterEach(() => rmSync(join(root, "claude", "skills"), { recursive: true }));
 
 		/** Steers a turn while its tool runs. Returns the request that carries the
-		 *  tool's result, then any that follow once Claude Code is done. */
-		const steered = async (steer) => {
+		 *  tool's result, then any that follow once Claude Code is done.
+		 *  A held message runs milliseconds after the turn's result. */
+		const steered = async (steer, settled = () => new Promise((resolve) => setTimeout(resolve, 1000)), ...next) => {
 			bridge.resetSharedSession();
+			answers.length = 0;
 			const context = { ...contextFor("use the tool"), tools };
 			const bodies = await record(async () => {
-				answers.push(CALL_READ);
+				answers.push(CALL_READ, ...next);
 				const reply = await live(context);
 				assert.equal(reply.stopReason, "toolUse");
 				const messages = [...context.messages, reply,
 					{ role: "toolResult", toolCallId: reply.content.find((block) => block.type === "toolCall").id, toolName: "read", content: [{ type: "text", text: "done" }], isError: false, timestamp: 2 },
 					{ role: "user", content: steer, timestamp: 3 }];
 				await live({ ...context, messages });
-				// A held message runs milliseconds after the turn's result.
-				await new Promise((resolve) => setTimeout(resolve, 1000));
+				await settled();
 			});
 			return bodies.slice(1);
 		};
@@ -404,13 +415,69 @@ describe("an opening prompt is taken as written, through the real Claude Code", 
 			if (Array.isArray(steer)) assert.ok(bodies[0].includes(image.data), "the steer lost its image");
 		});
 
-		it("while an ordinary steer stays as it was", { timeout: 60_000 }, async () => {
+		for (const [what, steer, text] of [
+			["an ordinary steer", "ordinary words, and/or a slash"],
+			["a skill's name before an image", [{ type: "text", text: "/invented-skill" }, image], "/invented-skill"],
+			["a skill's name on a later line", "words\n/invented-skill", "words\\n/invented-skill"],
+		]) it(`while ${what} stays as it was`, { timeout: 60_000 }, async () => {
 			unmark();
-			const before = await steered("ordinary words, and/or a slash");
-			assert.equal(before.length, 1);
-			assert.ok(messageText(before[0]).includes("ordinary words, and/or a slash"));
+			const before = await steered(steer);
+			assert.equal(before.length, 1, "Claude Code held the steer");
+			assert.ok(messageText(before[0]).includes(text ?? steer));
 			bridge.setQuery(null);
-			assert.deepEqual(await steered("ordinary words, and/or a slash"), before);
+			assert.deepEqual(await steered(steer), before);
+		});
+
+		/** Steers too late for the turn, so Claude Code runs the steer as a turn of
+		 *  its own, and returns that turn's request. No timers: the steer waits for
+		 *  the tool's result to reach the model, whose answer waits for the steer. */
+		const steeredLate = async (steer, { marked = true, env = {} } = {}) => {
+			const signal = () => { let fire; const promise = new Promise((resolve) => { fire = resolve; }); return { promise, fire }; };
+			const resultSent = signal(), steerWritten = signal(), ownTurn = signal();
+			bridge.setQuery(({ prompt, options }) => {
+				async function* late() {
+					// Asking for the next message tells the bridge this one is written.
+					const ask = () => { const next = prompt.next(); next.catch(() => {}); return next; };
+					for (let next = ask(); ;) {
+						const { value, done } = await next;
+						if (done) return;
+						next = ask();
+						if (!value.priority) { yield value; continue; }
+						await resultSent.promise;
+						const { client_composed: _mark, ...unmarked } = value;
+						yield marked ? value : unmarked;
+						steerWritten.fire();
+					}
+				}
+				return query({ prompt: late(), options: { ...options, env: { ...options.env, ...env },
+					settings: { ...options.settings, env: { ...options.settings.env, ...env } } } });
+			});
+			const bodies = await steered(steer, () => ownTurn.promise,
+				async () => { resultSent.fire(); await steerWritten.promise; return OK; },
+				() => { ownTurn.fire(); return OK; });
+			assert.equal(bodies.length, 2);
+			assert.ok(!messageText(bodies[0]).includes("steered late"), "the steer was not late");
+			return bodies[1];
+		};
+
+		it("also when it is too late for the turn", { timeout: 60_000 }, async () => {
+			const steer = "/invented-skill steered late";
+			assert.ok((await steeredLate(steer, { marked: false })).includes(SKILL_TEXT), "Claude Code no longer loads the skill; this test proves nothing");
+			const body = await steeredLate(steer);
+			assert.ok(!body.includes(SKILL_TEXT), "the skill's text is in a request");
+			assert.ok(messageText(body).includes(`"${steer}"`), "the steer did not arrive as written");
+		});
+
+		// Claude Code may still add its note here; the file's content must stay out.
+		it("while an ordinary steer that is too late attaches no file", { timeout: 60_000 }, async (t) => {
+			const file = join(cwd, "late.txt");
+			writeFileSync(file, "invented-late-content-2b8d\n");
+			t.after(() => rmSync(file));
+			const steer = ["steered late, see", `@${file}`, "please"].join(" ");
+			assert.ok((await steeredLate(steer, { env: { [SWITCH]: "0" } })).includes("invented-late-content-2b8d"), "Claude Code no longer attaches the file; this test proves nothing");
+			const body = await steeredLate(steer);
+			assert.ok(!body.includes("invented-late-content-2b8d"), "the file's content is in a request");
+			assert.ok(messageText(body).includes(steer), "the steer did not arrive as written");
 		});
 	});
 
